@@ -24,6 +24,11 @@ Route::prefix('public')->group(function () {
     Route::get('settings/hotel', [\App\Http\Controllers\Api\HotelSettingController::class, 'publicShow']);
 
     Route::post('participate', [\App\Http\Controllers\ContestController::class, 'store']);
+
+    // Guest services (room-service style requests, no login required)
+    Route::get('general-services', [\App\Http\Controllers\Api\GeneralServiceController::class, 'publicIndex']);
+    Route::get('rooms/occupied', [\App\Http\Controllers\Api\GeneralServiceRequestController::class, 'occupiedRooms']);
+    Route::post('general-service-requests', [\App\Http\Controllers\Api\GeneralServiceRequestController::class, 'store']);
 });
 
 // Protected API
@@ -47,6 +52,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::apiResource('customers', \App\Http\Controllers\Api\CustomerController::class);
     Route::apiResource('users', \App\Http\Controllers\Api\UserController::class);
     Route::apiResource('services', \App\Http\Controllers\Api\ServiceController::class);
+    Route::apiResource('general-services', \App\Http\Controllers\Api\GeneralServiceController::class)->except(['show']);
     Route::get('reservation-services/{reservationService}/pdf', [\App\Http\Controllers\Api\ReservationServiceController::class, 'exportPdf']);
     Route::apiResource('reservation-services', \App\Http\Controllers\Api\ReservationServiceController::class)
         ->middlewareFor(['store', 'update', 'destroy'], 'shift.open');

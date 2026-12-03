@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\GeneralServiceRequest;
 use App\Models\HotelSetting;
 use App\Models\Reservation;
 use App\Models\Room;
@@ -20,6 +21,7 @@ class WhatsAppCloudApiService
     private string $apiVersion;
     private ?string $phoneNumberId;
     private ?string $accessToken;
+    private ?string $wabaId;
     private string $defaultCountryCode;
 
     public function __construct()
@@ -30,6 +32,7 @@ class WhatsAppCloudApiService
         $this->apiVersion = (string)($config['api_version'] ?? 'v21.0');
         $this->phoneNumberId = $config['phone_number_id'] ?? null;
         $this->accessToken = $config['access_token'] ?? null;
+        $this->wabaId = $config['waba_id'] ?? null;
         $this->defaultCountryCode = (string)($config['default_country_code'] ?? '249');
     }
 
@@ -183,6 +186,51 @@ class WhatsAppCloudApiService
 
             if (!$result['success']) {
                 Log::warning("WhatsAppCloudApiService: cleaning template failed for {$phone}, falling back to free text.", [
+                    'error' => $result['error'] ?? null,
+                ]);
+                $result = $this->sendTextMessage($phone, $message);
+            }
+
+            $results[] = $result;
+        }
+
+        return [
+            'success' => true,
+            'sent' => count(array_filter($results, fn ($r) => $r['success'])),
+            'results' => $results,
+        ];
+    }
+
+    /**
+     * Notify staff (numbers configured in settings for the "service_request"
+     * event) that a guest submitted a general service request. Falls back to
+     * free text (which only delivers inside Meta's 24h session window) if the
+     * template fails or isn't approved yet.
+     */
+    public function sendGeneralServiceRequestTemplate(GeneralServiceRequest $serviceRequest): array
+    {
+        $numbers = WhatsAppNotificationNumber::where('event', 'service_request')->pluck('phone');
+
+        if ($numbers->isEmpty()) {
+            return ['success' => true, 'sent' => 0, 'results' => []];
+        }
+
+        $roomNumber = (string) $serviceRequest->room->number;
+        $serviceName = $serviceRequest->generalService->name;
+        $timestamp = $serviceRequest->created_at->format('Y-m-d H:i');
+
+        $message = "🛎️ *طلب خدمة جديد*\n\n"
+            . "الغرفة: {$roomNumber}\n"
+            . "الخدمة المطلوبة: {$serviceName}\n"
+            . "الوقت: {$timestamp}\n"
+            . 'يرجى المتابعة مع النزيل.';
+
+        $results = [];
+        foreach ($numbers as $phone) {
+            $result = $this->sendTemplateMessage($phone, 'guest_service_request_staff', 'ar', [$roomNumber, $serviceName, $timestamp]);
+
+            if (!$result['success']) {
+                Log::warning("WhatsAppCloudApiService: service_request template failed for {$phone}, falling back to free text.", [
                     'error' => $result['error'] ?? null,
                 ]);
                 $result = $this->sendTextMessage($phone, $message);
@@ -461,6 +509,75 @@ class WhatsAppCloudApiService
         ]);
 
         return ['success' => false, 'error' => $errorMessage, 'data' => $responseData];
+    }
+
+    /**
+     * Get the WABA's message templates (name, status, category, ...).
+     */
+    public function getTemplates(): array
+    {
+        if (!$this->accessToken || !$this->wabaId) {
+            Log::error('WhatsAppCloudApiService: Access token or WABA ID not configured.');
+            return ['success' => false, 'error' => 'WhatsApp Cloud API service not configured. Missing access token or WABA ID.', 'data' => null];
+        }
+
+        $endpoint = "{$this->baseUrl}/{$this->apiVersion}/{$this->wabaId}/message_templates";
+
+        try {
+            $response = Http::withToken($this->accessToken)->get($endpoint);
+            $responseData = $response->json();
+
+            if ($response->successful()) {
+                return ['success' => true, 'data' => $responseData];
+            }
+
+            return ['success' => false, 'error' => $responseData['error']['message'] ?? 'Failed to get templates.', 'data' => $responseData];
+        } catch (\Exception $e) {
+            Log::error('WhatsAppCloudApiService getTemplates Exception: ' . $e->getMessage());
+            return ['success' => false, 'error' => $e->getMessage(), 'data' => null];
+        }
+    }
+
+    /**
+     * Creates (submits for review) a WhatsApp message template. Meta reviews
+     * and approves/rejects it asynchronously — the template cannot be used to
+     * send messages until its status is APPROVED (check via getTemplates()).
+     *
+     * @param array $components Template components (HEADER/BODY/FOOTER/BUTTONS), Graph API shape
+     */
+    public function createTemplate(string $name, string $languageCode, array $components, string $category = 'UTILITY'): array
+    {
+        if (!$this->accessToken || !$this->wabaId) {
+            Log::error('WhatsAppCloudApiService: Access token or WABA ID not configured.');
+            return ['success' => false, 'error' => 'WhatsApp Cloud API service not configured.'];
+        }
+
+        $endpoint = "{$this->baseUrl}/{$this->apiVersion}/{$this->wabaId}/message_templates";
+
+        try {
+            $response = Http::withToken($this->accessToken)
+                ->asJson()
+                ->post($endpoint, [
+                    'name' => $name,
+                    'language' => $languageCode,
+                    'category' => $category,
+                    'components' => $components,
+                ]);
+
+            $responseData = $response->json();
+
+            if ($response->successful()) {
+                return ['success' => true, 'data' => $responseData];
+            }
+
+            $errorMessage = $responseData['error']['error_user_msg'] ?? $responseData['error']['message'] ?? 'Failed to create template.';
+            Log::error("WhatsAppCloudApiService: {$errorMessage}", ['response' => $responseData]);
+
+            return ['success' => false, 'error' => $errorMessage, 'data' => $responseData];
+        } catch (\Exception $e) {
+            Log::error('WhatsAppCloudApiService createTemplate Exception: ' . $e->getMessage());
+            return ['success' => false, 'error' => $e->getMessage()];
+        }
     }
 
     /**
