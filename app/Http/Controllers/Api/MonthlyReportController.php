@@ -21,9 +21,9 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 /**
  * Monthly reservations report (التقرير الشهري): one row per day of the month with
  * occupied / vacant apartments, occupancy rate, and amounts in SDG and USD on their
- * actual dates: stay charges spread over the nights they cover and accumulated over
- * all time (all bookings up to that day), payments on the day they were received,
- * remaining = all bookings so far − all payments so far.
+ * actual dates: stay charges spread over the nights they cover and accumulated from
+ * the 1st of the month (bookings so far), payments on the day they were received,
+ * remaining = bookings so far − payments so far.
  * Amounts come from reservation transactions (same source as كشف الحساب).
  */
 class MonthlyReportController extends Controller
@@ -264,29 +264,16 @@ class MonthlyReportController extends Controller
 
         // Amounts on their actual dates: a stay charge is spread over the nights it
         // covers; other charges and every payment go on the day they were recorded.
-        // Everything dated before the month goes into the opening balance, so the
-        // bookings total is all bookings ever up to each day, not just this month's.
-        $opening = ['total' => $zero(), 'paid' => $zero()];
         $transactions = Transaction::with('reservation:id,status,check_in_date,check_out_date')
             ->whereHas('reservation', fn ($q) => $q->where('status', '<>', 'cancelled'))
-            ->where(function ($q) use ($to) {
-                $q->where('transaction_date', '<=', $to . ' 23:59:59')
-                    ->orWhere(fn ($x) => $x->where('type', 'debit')->where('check_in_date', '<=', $to))
+            ->where(function ($q) use ($from, $to) {
+                $q->whereBetween('transaction_date', [$from . ' 00:00:00', $to . ' 23:59:59'])
+                    ->orWhere(fn ($x) => $x->where('type', 'debit')
+                        ->where('check_in_date', '<=', $to)->where('check_out_date', '>', $from))
                     ->orWhere(fn ($x) => $x->where('type', 'debit')->whereNotNull('room_id')->whereNull('check_in_date')
-                        ->whereHas('reservation', fn ($r) => $r->where('check_in_date', '<=', $to)));
+                        ->whereHas('reservation', fn ($r) => $r->where('check_in_date', '<=', $to)->where('check_out_date', '>', $from)));
             })
             ->get();
-
-        $add = function (?string $date, string $key, string $currency, float $amount) use (&$days, &$opening, $from) {
-            if (!$date) {
-                return;
-            }
-            if ($date < $from) {
-                $opening[$key][$currency] += $amount;
-            } elseif (isset($days[$date])) {
-                $days[$date][$key][$currency] += $amount;
-            }
-        };
 
         foreach ($transactions as $t) {
             $currency = in_array($t->currency, self::CURRENCIES, true) ? $t->currency : 'SDG';
@@ -294,7 +281,9 @@ class MonthlyReportController extends Controller
             $recordedOn = $toDate($t->transaction_date ?? $t->created_at);
 
             if ($t->type === 'credit') {
-                $add($recordedOn, 'paid', $currency, $amount);
+                if (isset($days[$recordedOn])) {
+                    $days[$recordedOn]['paid'][$currency] += $amount;
+                }
                 continue;
             }
             if ($t->type !== 'debit') {
@@ -308,10 +297,13 @@ class MonthlyReportController extends Controller
                 $nights = Carbon::parse($ci)->diffInDays(Carbon::parse($co));
                 $perNight = $amount / max(1, $nights);
                 for ($n = Carbon::parse($ci); $n->toDateString() < $co; $n->addDay()) {
-                    $add($n->toDateString(), 'total', $currency, $perNight);
+                    $date = $n->toDateString();
+                    if (isset($days[$date])) {
+                        $days[$date]['total'][$currency] += $perNight;
+                    }
                 }
-            } else {
-                $add($recordedOn, 'total', $currency, $amount);
+            } elseif (isset($days[$recordedOn])) {
+                $days[$recordedOn]['total'][$currency] += $amount;
             }
         }
 
@@ -321,21 +313,17 @@ class MonthlyReportController extends Controller
             'total' => $zero(), 'paid' => $zero(), 'remaining' => $zero(),
         ];
 
-        // Bookings total is cumulative: all bookings ever, up to that day. Paid stays per
-        // day; remaining = all bookings so far − all payments so far (balance on that day).
-        $runTotal = $opening['total'];
-        $runPaid = $opening['paid'];
+        // Bookings total is cumulative: everything charged from the 1st up to that day.
+        // Paid stays per day; remaining = bookings so far − paid so far (balance as of that day).
         foreach ($days as $day) {
             $occupied = min(count($day['rooms']), $totalRooms);
             $cumulative = [];
             $remaining = [];
             foreach (self::CURRENCIES as $c) {
-                $runTotal[$c] += $day['total'][$c];
-                $runPaid[$c] += $day['paid'][$c];
+                $totals['total'][$c] += $day['total'][$c];
                 $totals['paid'][$c] += $day['paid'][$c];
-                $cumulative[$c] = round($runTotal[$c], 2);
-                $remaining[$c] = round($runTotal[$c] - $runPaid[$c], 2);
-                $totals['total'][$c] = $cumulative[$c];
+                $cumulative[$c] = round($totals['total'][$c], 2);
+                $remaining[$c] = round($totals['total'][$c] - $totals['paid'][$c], 2);
                 $totals['remaining'][$c] = $remaining[$c];
             }
             $day['total'] = $cumulative;
