@@ -70,8 +70,16 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('reservations/{reservation}/cancel',[\App\Http\Controllers\Api\ReservationController::class, 'cancel']);
     Route::post('reservations/{reservation}/change-dates', [\App\Http\Controllers\Api\ReservationController::class, 'changeDates'])->middleware('shift.open');
     Route::post('reservations/{reservation}/extend',[\App\Http\Controllers\Api\ReservationController::class, 'extend'])->middleware('shift.open');
+    Route::post('reservations/{reservation}/cancel-extension', [\App\Http\Controllers\Api\ReservationController::class, 'cancelExtension'])->middleware('shift.open');
+    Route::post('reservations/{reservation}/guests', [\App\Http\Controllers\Api\ReservationGuestController::class, 'store']);
+    Route::put('reservations/{reservation}/guests/{guest}', [\App\Http\Controllers\Api\ReservationGuestController::class, 'update']);
+    Route::delete('reservations/{reservation}/guests/{guest}', [\App\Http\Controllers\Api\ReservationGuestController::class, 'destroy']);
+    Route::post('reservations/{reservation}/guests/{guest}/check-in', [\App\Http\Controllers\Api\ReservationGuestController::class, 'checkIn']);
+    Route::post('reservations/{reservation}/guests/{guest}/check-out', [\App\Http\Controllers\Api\ReservationGuestController::class, 'checkOut']);
     Route::post('reservations/{reservation}/transfer-room', [\App\Http\Controllers\Api\ReservationController::class, 'transferRoom'])->middleware('shift.open');
     Route::get('reservations/export/excel', [\App\Http\Controllers\Api\ReservationController::class, 'exportExcel']);
+    Route::get('reports/monthly', [\App\Http\Controllers\Api\MonthlyReportController::class, 'show']);
+    Route::get('reports/monthly/excel', [\App\Http\Controllers\Api\MonthlyReportController::class, 'export']);
     Route::get('reports/daily/excel', [AppHttpControllersApiDailyReportController::class, 'export']);
     Route::post('reservations/send-checkout-reminders', [\App\Http\Controllers\Api\ReservationController::class, 'sendCheckoutReminders']);
     Route::post('reservations/{reservation}/send-checkout-reminder', [\App\Http\Controllers\Api\ReservationController::class, 'sendCheckoutReminder']);

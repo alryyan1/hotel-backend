@@ -75,7 +75,7 @@ class ReservationController extends Controller
     public function index(Request $request)
     {
         $query = Reservation::with(['customer', 'rooms.type', 'transactions', 'creationLog.user:id,name'])
-            ->withExists(['statusLogs as has_room_transfer' => fn ($q) => $q->whereNotNull('notes')])
+            ->withExists(['statusLogs as has_room_transfer' => fn ($q) => $q->where('notes', 'like', 'تحويل غرفة%')])
             ->withCount('services');
 
         // Search functionality
@@ -181,7 +181,31 @@ class ReservationController extends Controller
             'rooms.*.check_in_date' => ['nullable', 'date'],
             'rooms.*.check_out_date' => ['nullable', 'date', 'after:rooms.*.check_in_date'],
             'rooms.*.rate' => ['nullable', 'numeric', 'min:0'],
+            // Company bookings: who stays in which room (each room becomes its own reservation)
+            'guests' => ['nullable', 'array'],
+            'guests.*.room_id' => ['required', 'integer'],
+            'guests.*.name' => ['required', 'string', 'max:255'],
+            'guests.*.phone' => ['nullable', 'string', 'max:50'],
+        ], [
+            'guests.*.name.required' => 'يرجى إدخال اسم كل نزيل',
         ]);
+
+        $guestsByRoom = collect($data['guests'] ?? [])
+            ->map(fn ($g) => ['room_id' => (int) $g['room_id'], 'name' => trim($g['name']), 'phone' => $g['phone'] ?? null])
+            ->filter(fn ($g) => $g['name'] !== '')
+            ->groupBy('room_id');
+
+        // A company books for its staff: every room needs at least one named guest
+        $customer = \App\Models\Customer::find($data['customer_id']);
+        if ($customer?->type === 'company') {
+            $roomsWithoutGuests = collect($data['rooms'])->pluck('id')->filter(fn ($id) => !$guestsByRoom->has((int) $id));
+            if ($roomsWithoutGuests->isNotEmpty()) {
+                $numbers = \App\Models\Room::whereIn('id', $roomsWithoutGuests)->pluck('number')->implode('، ');
+                return response()->json(['message' => "يرجى إدخال اسم نزيل واحد على الأقل لكل غرفة في حجز الشركة (غرفة {$numbers})"], 422);
+            }
+        } else {
+            $guestsByRoom = collect();
+        }
 
         // The whole reservation bills in a single currency, fixed at booking time.
         $currency = $data['currency'] ?? 'SDG';
@@ -233,7 +257,7 @@ class ReservationController extends Controller
 
         // Each room gets its own reservation (own number, debit and lifecycle);
         // all-or-nothing so a failure never leaves only some of the rooms booked.
-        $reservations = DB::transaction(function () use ($data, $roomsById, $currency, $request) {
+        $reservations = DB::transaction(function () use ($data, $roomsById, $currency, $request, $guestsByRoom) {
             $created = collect();
 
             foreach ($data['rooms'] as $roomReq) {
@@ -283,7 +307,13 @@ class ReservationController extends Controller
 
                 $reservation->update(['total_amount' => $roomAmount]);
 
-                $created->push($reservation->load(['customer', 'rooms', 'transactions']));
+                foreach ($guestsByRoom->get($room->id, []) as $guest) {
+                    $reservation->guests()->create(['name' => $guest['name'], 'phone' => $guest['phone']]);
+                    // The company's guest list is the one source of names
+                    $reservation->customer->rememberGuest($guest['name'], $guest['phone']);
+                }
+
+                $created->push($reservation->load(['customer', 'rooms', 'transactions', 'guests']));
             }
 
             return $created;
@@ -554,9 +584,13 @@ class ReservationController extends Controller
 
         $data = $request->validate([
             'key_cards_issued' => ['required', 'integer', 'min:1', 'max:20'],
+            // Guests arriving now; the rest check in on their own later. Omitted = all of them.
+            'guest_ids' => ['nullable', 'array', 'min:1'],
+            'guest_ids.*' => ['integer'],
         ], [
             'key_cards_issued.required' => 'يرجى إدخال عدد كروت الأبواب المسلّمة',
             'key_cards_issued.min' => 'يجب تسليم كرت واحد على الأقل',
+            'guest_ids.min' => 'يرجى اختيار نزيل واحد على الأقل وصل الآن',
         ]);
 
         // Unless enabled in hotel settings, check-in is only allowed on the arrival date
@@ -609,15 +643,32 @@ class ReservationController extends Controller
             ], 422);
         }
 
+        $arrivingGuests = $reservation->guests()->whereNull('checked_in_at')
+            ->when(!empty($data['guest_ids']), fn ($q) => $q->whereIn('id', $data['guest_ids']))
+            ->get();
+        if (!empty($data['guest_ids']) && $arrivingGuests->isEmpty()) {
+            return response()->json(['message' => 'النزلاء المختارون غير موجودين في هذا الحجز'], 422);
+        }
+
         // Update reservation status to checked_in
         $fromStatus = $reservation->status;
-        $reservation->update([
-            'status' => 'checked_in',
-            'key_cards_issued' => $data['key_cards_issued'],
-            'key_cards_returned' => null,
-        ]);
-        $this->logStatusChange($reservation, $fromStatus, 'checked_in', $request->user()?->id);
-        $this->logNote($reservation, "تسليم كروت الأبواب: {$data['key_cards_issued']}", $request->user()?->id);
+        $userId = $request->user()?->id;
+        DB::transaction(function () use ($reservation, $data, $arrivingGuests, $userId) {
+            $reservation->update([
+                'status' => 'checked_in',
+                'key_cards_issued' => $data['key_cards_issued'],
+                'key_cards_returned' => null,
+            ]);
+            foreach ($arrivingGuests as $guest) {
+                $guest->update(['checked_in_at' => now(), 'checked_in_by' => $userId]);
+            }
+        });
+        $this->logStatusChange($reservation, $fromStatus, 'checked_in', $userId);
+        $this->logNote($reservation, "تسليم كروت الأبواب: {$data['key_cards_issued']}", $userId);
+        // With a single guest the reservation's own check-in says it all
+        if ($reservation->guests()->count() > 1 && $arrivingGuests->isNotEmpty()) {
+            $this->logNote($reservation, 'وصول نزيل: ' . $arrivingGuests->pluck('name')->implode('، '), $userId);
+        }
 
         return response()->json($reservation->fresh()->load(['customer', 'rooms', 'transactions']));
     }
@@ -685,6 +736,10 @@ class ReservationController extends Controller
             }
         }
 
+        $departingGuests = $reservation->guests()->count() > 1
+            ? $reservation->guests()->whereNotNull('checked_in_at')->whereNull('checked_out_at')->pluck('name')
+            : collect();
+
         DB::transaction(function () use ($reservation, $newCheckOutDate, $isEarlyCheckout, $refundAmount, $remainingDays, $data) {
             foreach ($reservation->rooms as $room) {
                 \App\Models\CleaningNotification::create([
@@ -720,6 +775,10 @@ class ReservationController extends Controller
             }
 
             $reservation->update($updateData);
+
+            // Whoever is still in-house leaves with the reservation
+            $reservation->guests()->whereNotNull('checked_in_at')->whereNull('checked_out_at')
+                ->update(['checked_out_at' => now(), 'checked_out_by' => request()->user()?->id]);
         });
 
         $this->logStatusChange($reservation, 'checked_in', 'checked_out', $request->user()?->id);
@@ -727,6 +786,9 @@ class ReservationController extends Controller
             ? "إرجاع كروت الأبواب: {$data['key_cards_returned']} من {$issuedCards}"
             : "إرجاع كروت الأبواب: {$data['key_cards_returned']}";
         $this->logNote($reservation, $cardsNote, $request->user()?->id);
+        if ($departingGuests->isNotEmpty()) {
+            $this->logNote($reservation, 'مغادرة نزيل: ' . $departingGuests->implode('، '), $request->user()?->id);
+        }
 
         $whatsappEnabled = HotelSetting::first()->whatsapp_notifications_enabled ?? true;
         if ($whatsappEnabled) {
@@ -1027,6 +1089,96 @@ class ReservationController extends Controller
         return response()->json($reservation->fresh()->load(['customer', 'rooms', 'transactions']));
     }
 
+    /**
+     * Undo the reservation's latest extension: delete its charges from the customer
+     * ledger (كشف الحساب) and move the check-out date back to where it was before.
+     * Only the latest extension can be undone, and only while nothing that depends
+     * on it (a later date change or room transfer) has happened since.
+     */
+    public function cancelExtension(Request $request, Reservation $reservation)
+    {
+        if (in_array($reservation->status, ['cancelled', 'checked_out'])) {
+            return response()->json(['message' => 'لا يمكن إلغاء التمديد لحجز ملغي أو منتهٍ'], 422);
+        }
+
+        $data = $request->validate([
+            'transaction_id' => ['nullable', 'integer'],
+        ]);
+
+        $isExtension = fn ($q) => $q->where('operation_type', 'extension')
+            ->orWhere('reference', 'like', 'EXT-%');
+
+        $latest = Transaction::where('reservation_id', $reservation->id)
+            ->where('type', 'debit')
+            ->where($isExtension)
+            ->orderByDesc('id')
+            ->first();
+
+        if (!$latest) {
+            return response()->json(['message' => 'لا يوجد تمديد لهذا الحجز'], 422);
+        }
+
+        if (!$latest->check_in_date || !$latest->check_out_date) {
+            return response()->json(['message' => 'لا يمكن إلغاء هذا التمديد لأنه مسجل بصيغة قديمة'], 422);
+        }
+
+        $currentCheckOut = substr((string) $reservation->check_out_date, 0, 10);
+        $extensionFrom   = $latest->check_in_date->toDateString();
+        $extensionTo     = $latest->check_out_date->toDateString();
+
+        // A later date change re-priced the stay, so this extension no longer stands on its own
+        if ($extensionTo !== $currentCheckOut) {
+            return response()->json(['message' => 'لا يمكن إلغاء التمديد لأنه تم تعديل تواريخ الحجز بعده'], 422);
+        }
+
+        // Every room extended in the same batch shares the same date range
+        $batch = Transaction::where('reservation_id', $reservation->id)
+            ->where('type', 'debit')
+            ->where($isExtension)
+            ->whereDate('check_in_date', $extensionFrom)
+            ->whereDate('check_out_date', $extensionTo)
+            ->get();
+
+        if (!empty($data['transaction_id']) && !$batch->contains('id', (int) $data['transaction_id'])) {
+            return response()->json(['message' => 'يمكن إلغاء آخر تمديد للحجز فقط'], 422);
+        }
+
+        $transferredSince = Transaction::where('reservation_id', $reservation->id)
+            ->where('id', '>', $batch->min('id'))
+            ->where(fn ($q) => $q->where('operation_type', 'transfer')->orWhere('reference', 'like', 'TRF-%'))
+            ->exists();
+
+        if ($transferredSince) {
+            return response()->json(['message' => 'لا يمكن إلغاء التمديد لأنه تم تحويل غرفة بعده'], 422);
+        }
+
+        $amount = (float) $batch->sum('amount');
+
+        DB::transaction(function () use ($reservation, $batch, $amount, $extensionFrom, $extensionTo) {
+            foreach ($reservation->rooms as $room) {
+                $pivotOut = $room->pivot->check_out_date;
+                if ($pivotOut && substr((string) $pivotOut, 0, 10) === $extensionTo) {
+                    $reservation->rooms()->updateExistingPivot($room->id, ['check_out_date' => $extensionFrom]);
+                }
+            }
+
+            $reservation->check_out_date = $extensionFrom;
+            $reservation->total_amount = max(0, (float) $reservation->total_amount - $amount);
+            $reservation->save();
+
+            // Permanent removal, like every other cancelled charge (see Transaction model)
+            $batch->each->forceDelete();
+        });
+
+        $this->logNote(
+            $reservation,
+            "إلغاء تمديد: تاريخ المغادرة من {$extensionTo} إلى {$extensionFrom} (حذف " . number_format($amount, 2) . " {$reservation->currency})",
+            $request->user()?->id
+        );
+
+        return response()->json($reservation->fresh()->load(['customer', 'rooms.type', 'transactions']));
+    }
+
     public function transferRoom(Request $request, Reservation $reservation)
     {
         if (in_array($reservation->status, ['cancelled', 'checked_out'])) {
@@ -1181,73 +1333,95 @@ class ReservationController extends Controller
     }
 
     /**
-     * Export reservations to Excel
+     * Daily room status report (Excel): every room/apartment with its status on the
+     * report day — available, occupied, departing, booked, under maintenance or
+     * cleaning — and, when a reservation holds it, that reservation's details.
+     * Built on each download, so it always shows the day it is asked for.
      */
     public function exportExcel(Request $request): StreamedResponse
     {
-        $query = Reservation::with(['customer', 'rooms', 'transactions']);
-
-        // Daily report: only reservations created during one hotel day (12:00 → 11:59 next
-        // day, same window as the list's created_at_date filter). Defaults to the current
-        // hotel day — before noon that's still the day that started yesterday at 12:00.
         $now = \Carbon\Carbon::now();
-        $reportDay = !empty($request->created_at_date)
-            ? \Carbon\Carbon::parse($request->created_at_date)->startOfDay()
-            : ($now->hour < 12 ? $now->copy()->subDay()->startOfDay() : $now->copy()->startOfDay());
-        $dayStart = $reportDay->copy()->setTime(12, 0, 0);
-        $dayEnd = $reportDay->copy()->addDay()->setTime(11, 59, 59);
-        $query->whereBetween('created_at', [$dayStart, $dayEnd]);
+        $dayParam = $request->input('date') ?: $request->input('created_at_date');
+        $reportDay = $dayParam ? \Carbon\Carbon::parse($dayParam)->startOfDay() : $now->copy()->startOfDay();
+        $day = $reportDay->toDateString();
+        $isToday = $day === $now->toDateString();
 
-        // Apply the same filters as index method
-        if ($request->has('search') && !empty($request->search)) {
-            $searchTerm = $request->search;
-            $query->where(function ($q) use ($searchTerm) {
-                $q->whereHas('customer', function ($customerQuery) use ($searchTerm) {
-                    $customerQuery->where('name', 'like', "%{$searchTerm}%")
-                        ->orWhere('phone', 'like', "%{$searchTerm}%")
-                        ->orWhere('email', 'like', "%{$searchTerm}%");
-                })
-                    ->orWhereHas('stayRooms', function ($roomQuery) use ($searchTerm) {
-                        $roomQuery->where('number', 'like', "%{$searchTerm}%");
-                    })
-                    ->orWhere('id', 'like', "%{$searchTerm}%");
-            });
-        }
+        $rooms = \App\Models\Room::with(['type', 'floor', 'status'])->get()
+            ->sortBy(fn ($room) => $room->number, SORT_NATURAL)
+            ->values();
 
-        if ($request->has('status') && $request->status !== 'all' && !empty($request->status)) {
-            $query->where('status', $request->status);
-        }
+        // Reservations touching the day, plus in-house guests past their departure date
+        $reservations = Reservation::with(['customer', 'stayRooms', 'transactions'])
+            ->where('status', '<>', 'cancelled')
+            ->where(function ($q) use ($day) {
+                $q->where(fn ($x) => $x->where('check_in_date', '<=', $day)->where('check_out_date', '>=', $day))
+                    ->orWhere('status', 'checked_in');
+            })
+            ->get();
 
-        if ($request->has('customer_id') && !empty($request->customer_id)) {
-            $query->where('customer_id', $request->customer_id);
-        }
+        $toDate = fn ($value) => $value ? substr((string) ($value instanceof \Carbon\Carbon ? $value->toDateString() : $value), 0, 10) : null;
 
-        if (
-            $request->has('date_from') && !empty($request->date_from) &&
-            $request->has('date_to') && !empty($request->date_to)
-        ) {
-            $dateFrom = $request->date_from;
-            $dateTo = $request->date_to;
-            $query->where('check_in_date', '<=', $dateTo)
-                ->where('check_out_date', '>=', $dateFrom);
-        } else {
-            if ($request->has('date_from') && !empty($request->date_from)) {
-                $query->where('check_out_date', '>=', $request->date_from);
+        // For each room, the reservation holding it on the day and how
+        $roomStays = [];
+        $rank = ['occupied' => 4, 'overdue' => 4, 'departing' => 3, 'booked' => 2, 'departed' => 1];
+        foreach ($reservations as $reservation) {
+            foreach ($reservation->stayRooms as $room) {
+                $ci = $toDate($room->pivot->check_in_date) ?? $toDate($reservation->check_in_date);
+                $co = $toDate($room->pivot->check_out_date) ?? $toDate($reservation->check_out_date);
+                $inHouse = $reservation->status === 'checked_in' && !$room->pivot->transferred_at;
+
+                if ($ci <= $day && $day < $co) {
+                    $state = match (true) {
+                        $inHouse => 'occupied',
+                        $reservation->status === 'checked_out' => $isToday ? null : 'occupied',
+                        default => 'booked',
+                    };
+                } elseif ($co === $day) {
+                    $state = $inHouse ? 'departing' : ($reservation->status === 'checked_out' && $isToday ? 'departed' : null);
+                } elseif ($inHouse && $co < $day) {
+                    $state = 'overdue';
+                } else {
+                    $state = null;
+                }
+
+                if ($state && $rank[$state] > ($rank[$roomStays[$room->id]['state'] ?? ''] ?? 0)) {
+                    $roomStays[$room->id] = compact('reservation', 'state', 'ci', 'co');
+                }
             }
-
-            if ($request->has('date_to') && !empty($request->date_to)) {
-                $query->where('check_in_date', '<=', $request->date_to);
-            }
         }
 
-        $reservations = $query->orderBy('id', 'desc')->get();
+        $statusStyles = [
+            'available'   => ['label' => 'متاحة',        'color' => 'C6EFCE'],
+            'occupied'    => ['label' => 'مشغولة',       'color' => 'FFC7CE'],
+            'departing'   => ['label' => 'مغادرة اليوم', 'color' => 'FFEB9C'],
+            'booked'      => ['label' => 'محجوزة',       'color' => 'BDD7EE'],
+            'maintenance' => ['label' => 'قيد الصيانة',  'color' => 'D9D9D9'],
+            'cleaning'    => ['label' => 'قيد النظافة',  'color' => 'FFF2CC'],
+        ];
+
+        $reportRows = $rooms->map(function ($room) use ($roomStays) {
+            $stay = $roomStays[$room->id] ?? null;
+            $roomCode = $room->status->code ?? null;
+
+            // A guest in the room comes first; maintenance/cleaning otherwise; then bookings
+            $status = match (true) {
+                in_array($stay['state'] ?? null, ['occupied', 'overdue']) => 'occupied',
+                ($stay['state'] ?? null) === 'departing' => 'departing',
+                in_array($roomCode, ['maintenance', 'cleaning']) => $roomCode,
+                ($stay['state'] ?? null) === 'booked' => 'booked',
+                default => 'available',
+            };
+
+            return ['room' => $room, 'status' => $status, 'stay' => $stay];
+        });
 
         // Get hotel settings
         $hotelSettings = HotelSetting::first();
 
         $spreadsheet = new Spreadsheet();
         $sheet = $spreadsheet->getActiveSheet();
-        $sheet->setTitle('الحجوزات');
+        $sheet->setTitle('التقرير اليومي');
+        $lastCol = 'M';
 
         // Set RTL (Right-to-Left) direction
         $sheet->setRightToLeft(true);
@@ -1293,7 +1467,7 @@ class ReservationController extends Controller
         $hotelEmail = $hotelSettings?->email ?? '';
 
         // Set hotel name (centered, spanning multiple columns)
-        $sheet->mergeCells('C' . $currentRow . ':J' . $currentRow);
+        $sheet->mergeCells('C' . $currentRow . ':' . $lastCol . $currentRow);
         $sheet->setCellValue('C' . $currentRow, $hotelName);
         $sheet->getStyle('C' . $currentRow)->applyFromArray([
             'font' => ['bold' => true, 'size' => 18, 'color' => ['rgb' => '1F4E78']],
@@ -1310,7 +1484,7 @@ class ReservationController extends Controller
         if ($hotelEmail) $details[] = 'البريد: ' . $hotelEmail;
 
         if (!empty($details)) {
-            $sheet->mergeCells('C' . $currentRow . ':J' . $currentRow);
+            $sheet->mergeCells('C' . $currentRow . ':' . $lastCol . $currentRow);
             $sheet->setCellValue('C' . $currentRow, implode(' | ', $details));
             $sheet->getStyle('C' . $currentRow)->applyFromArray([
                 'font' => ['size' => 11, 'color' => ['rgb' => '666666']],
@@ -1321,8 +1495,8 @@ class ReservationController extends Controller
 
         // Report title
         $currentRow++;
-        $sheet->mergeCells('A' . $currentRow . ':J' . $currentRow);
-        $sheet->setCellValue('A' . $currentRow, 'تقرير الحجوزات اليومي');
+        $sheet->mergeCells('A' . $currentRow . ':' . $lastCol . $currentRow);
+        $sheet->setCellValue('A' . $currentRow, 'التقرير اليومي');
         $sheet->getStyle('A' . $currentRow)->applyFromArray([
             'font' => ['bold' => true, 'size' => 16, 'color' => ['rgb' => '1F4E78']],
             'alignment' => ['horizontal' => Alignment::HORIZONTAL_CENTER, 'vertical' => Alignment::VERTICAL_CENTER],
@@ -1331,178 +1505,168 @@ class ReservationController extends Controller
         $currentRow++;
 
         // Report date
-        $sheet->mergeCells('A' . $currentRow . ':J' . $currentRow);
+        $sheet->mergeCells('A' . $currentRow . ':' . $lastCol . $currentRow);
         $sheet->setCellValue(
             'A' . $currentRow,
-            'يوم ' . $reportDay->format('Y-m-d')
-                . ' (من ' . $dayStart->format('Y-m-d H:i') . ' إلى ' . $dayEnd->format('Y-m-d H:i') . ')'
-                . ' — تاريخ الطباعة: ' . $now->format('Y-m-d H:i')
+            'حالة الغرف يوم ' . $reportDay->format('Y-m-d') . ' — تاريخ الطباعة: ' . $now->format('Y-m-d H:i')
         );
         $sheet->getStyle('A' . $currentRow)->applyFromArray([
             'font' => ['size' => 10, 'color' => ['rgb' => '666666']],
             'alignment' => ['horizontal' => Alignment::HORIZONTAL_CENTER, 'vertical' => Alignment::VERTICAL_CENTER],
         ]);
         $currentRow++;
+
+        // Summary: how many rooms in each status, each in its status colour
+        $counts = $reportRows->countBy('status');
+        $summaryParts = ['إجمالي الغرف: ' . $reportRows->count()];
+        foreach ($statusStyles as $key => $style) {
+            $summaryParts[] = $style['label'] . ': ' . ($counts[$key] ?? 0);
+        }
+        $sheet->mergeCells('A' . $currentRow . ':' . $lastCol . $currentRow);
+        $sheet->setCellValue('A' . $currentRow, implode('   |   ', $summaryParts));
+        $sheet->getStyle('A' . $currentRow)->applyFromArray([
+            'font' => ['bold' => true, 'size' => 11],
+            'alignment' => ['horizontal' => Alignment::HORIZONTAL_CENTER, 'vertical' => Alignment::VERTICAL_CENTER],
+        ]);
+        $sheet->getRowDimension($currentRow)->setRowHeight(22);
+        $currentRow++;
         $currentRow++; // Empty row before table
 
-        // Headers (removed: عدد الضيوف, الحالة, الملاحظات)
-        $headers = ['رقم الحجز', 'العميل', 'الهاتف', 'الغرف', 'تاريخ الوصول', 'تاريخ المغادرة', 'العملة', 'المبلغ الإجمالي', 'المبلغ المدفوع', 'المتبقي'];
+        $headers = [
+            'رقم الغرفة', 'الطابق', 'النوع', 'الحالة', 'رقم الحجز', 'العميل',
+            'تاريخ الوصول', 'تاريخ المغادرة', 'العملة', 'المبلغ الإجمالي', 'طريقة الدفع', 'المدفوع', 'المتبقي',
+        ];
         $headerRow = $currentRow;
         $col = 'A';
 
         foreach ($headers as $header) {
             $sheet->setCellValue($col . $headerRow, $header);
-            $sheet->getStyle($col . $headerRow)->applyFromArray([
-                'font' => ['color' => ['rgb' => 'FFFFFF'], 'bold' => true, 'size' => 11],
-                'fill' => [
-                    'fillType' => Fill::FILL_SOLID,
-                    'startColor' => ['rgb' => '4472C4']
-                ],
-                'alignment' => ['horizontal' => Alignment::HORIZONTAL_RIGHT, 'vertical' => Alignment::VERTICAL_CENTER],
-                'borders' => [
-                    'allBorders' => [
-                        'borderStyle' => Border::BORDER_THIN,
-                        'color' => ['rgb' => '000000'],
-                    ],
-                ],
-            ]);
             $col++;
         }
+        $sheet->getStyle('A' . $headerRow . ':' . $lastCol . $headerRow)->applyFromArray([
+            'font' => ['color' => ['rgb' => 'FFFFFF'], 'bold' => true, 'size' => 11],
+            'fill' => ['fillType' => Fill::FILL_SOLID, 'startColor' => ['rgb' => '4472C4']],
+            'alignment' => ['horizontal' => Alignment::HORIZONTAL_RIGHT, 'vertical' => Alignment::VERTICAL_CENTER, 'wrapText' => true],
+            'borders' => ['allBorders' => ['borderStyle' => Border::BORDER_THIN, 'color' => ['rgb' => '000000']]],
+        ]);
         $sheet->getRowDimension($headerRow)->setRowHeight(25);
+        $sheet->freezePane('A' . ($headerRow + 1));
 
         $moneyFormat = '#,##0.00';
+        $methodLabels = ['cash' => 'نقدي', 'bankak' => 'بنكك', 'Ocash' => 'أوكاش', 'fawri' => 'فوري'];
 
-        // Data rows — amounts come from the reservation's transactions, the same source as
-        // the customer ledger (كشف الحساب): debits (rooms, extensions, transfers, services)
-        // make the total, credits (payments) the paid amount. Kept per currency, since SDG
-        // and USD are never summed together; a reservation with both gets one row each.
+        // One row per room. Amounts come from the reservation's transactions in its own
+        // currency — the same source as the customer ledger (كشف الحساب).
         $row = $currentRow + 1;
         $totalsByCurrency = [];
+        $countedReservations = [];
 
-        foreach ($reservations as $reservation) {
-            $rooms = $reservation->rooms->map(function ($room) {
-                return 'غرفة ' . $room->number;
-            })->implode(', ');
+        foreach ($reportRows as $entry) {
+            $room = $entry['room'];
+            $stay = $entry['stay'];
+            $reservation = $stay['reservation'] ?? null;
 
-            $byCurrency = [];
-            foreach ($reservation->transactions as $transaction) {
-                $currency = $transaction->currency ?? ($reservation->currency ?? 'SDG');
-                $byCurrency[$currency] ??= ['debit' => 0, 'credit' => 0];
-                $byCurrency[$currency][$transaction->type === 'debit' ? 'debit' : 'credit'] += (float) $transaction->amount;
-            }
-            if (empty($byCurrency)) {
-                $byCurrency[$reservation->currency ?? 'SDG'] = ['debit' => 0, 'credit' => 0];
-            }
+            $sheet->setCellValueExplicit('A' . $row, (string) $room->number, \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_STRING);
+            $sheet->setCellValue('B' . $row, $room->floor->number ?? '');
+            $sheet->setCellValue('C' . $row, $room->type->name ?? '');
+            $sheet->setCellValue('D' . $row, $statusStyles[$entry['status']]['label']);
 
-            foreach ($byCurrency as $currency => $amounts) {
-                $totalAmountValue = $amounts['debit'];
-                $paidAmountValue = $amounts['credit'];
-                $balanceValue = $totalAmountValue - $paidAmountValue;
+            if ($reservation) {
+                $currency = $reservation->currency ?? 'SDG';
+                $sameCurrency = $reservation->transactions->filter(fn ($t) => ($t->currency ?? $currency) === $currency);
+                $debit = (float) $sameCurrency->where('type', 'debit')->sum('amount');
+                $credit = (float) $sameCurrency->where('type', 'credit')->sum('amount');
 
-                $totalsByCurrency[$currency] ??= ['debit' => 0, 'credit' => 0];
-                $totalsByCurrency[$currency]['debit'] += $totalAmountValue;
-                $totalsByCurrency[$currency]['credit'] += $paidAmountValue;
-
-                $sheet->setCellValue('A' . $row, $reservation->id);
-                $sheet->setCellValue('B' . $row, $reservation->customer->name ?? '');
-                $sheet->setCellValueExplicit('C' . $row, (string) ($reservation->customer->phone ?? ''), \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_STRING);
-                $sheet->setCellValue('D' . $row, $rooms);
-                $sheet->setCellValue('E' . $row, $reservation->check_in_date ? date('Y-m-d', strtotime($reservation->check_in_date)) : '');
-                $sheet->setCellValue('F' . $row, $reservation->check_out_date ? date('Y-m-d', strtotime($reservation->check_out_date)) : '');
-                $sheet->setCellValue('G' . $row, $currency);
-                $sheet->setCellValue('H' . $row, $totalAmountValue);
-                $sheet->setCellValue('I' . $row, $paidAmountValue);
-                $sheet->setCellValue('J' . $row, $balanceValue);
-                $sheet->getStyle('H' . $row . ':J' . $row)->getNumberFormat()->setFormatCode($moneyFormat);
-
-                // Style data cells
-                $sheet->getStyle('A' . $row . ':J' . $row)->applyFromArray([
-                    'borders' => [
-                        'allBorders' => [
-                            'borderStyle' => Border::BORDER_THIN,
-                            'color' => ['rgb' => 'CCCCCC'],
-                        ],
-                    ],
-                    'alignment' => ['horizontal' => Alignment::HORIZONTAL_RIGHT, 'vertical' => Alignment::VERTICAL_CENTER],
-                ]);
-
-                // Highlight balance if positive (amount due)
-                if ($balanceValue > 0) {
-                    $sheet->getStyle('J' . $row)->applyFromArray([
-                        'font' => ['color' => ['rgb' => 'C00000'], 'bold' => true],
-                    ]);
+                // A reservation over several rooms (older bookings) is counted once in the totals
+                if (!isset($countedReservations[$reservation->id])) {
+                    $countedReservations[$reservation->id] = true;
+                    $totalsByCurrency[$currency] ??= ['debit' => 0, 'credit' => 0];
+                    $totalsByCurrency[$currency]['debit'] += $debit;
+                    $totalsByCurrency[$currency]['credit'] += $credit;
                 }
 
-                // Alternate row colors for better readability
-                if ($row % 2 == 0) {
-                    $sheet->getStyle('A' . $row . ':J' . $row)->applyFromArray([
-                        'fill' => [
-                            'fillType' => Fill::FILL_SOLID,
-                            'startColor' => ['rgb' => 'F2F2F2']
-                        ],
-                    ]);
+                // A company shows its guests' names under its own
+                $customerCell = $reservation->customer->name ?? '';
+                if (($reservation->customer->type ?? null) === 'company' && $reservation->guests->isNotEmpty()) {
+                    $customerCell .= "\n" . $reservation->guests->pluck('name')->implode('، ');
                 }
 
-                $row++;
+                $methods = $sameCurrency->where('type', 'credit')->pluck('method')->filter()->unique()
+                    ->map(fn ($m) => $methodLabels[$m] ?? $m)
+                    ->implode('، ');
+
+                $sheet->setCellValue('E' . $row, $reservation->id);
+                $sheet->setCellValue('F' . $row, $customerCell);
+                $sheet->setCellValue('G' . $row, $stay['ci']);
+                $sheet->setCellValue('H' . $row, $stay['co']);
+                $sheet->setCellValue('I' . $row, $currency);
+                $sheet->setCellValue('J' . $row, $debit);
+                $sheet->setCellValue('K' . $row, $methods ?: ($credit > 0 ? '-' : 'لم يُدفع'));
+                $sheet->setCellValue('L' . $row, $credit);
+                $sheet->setCellValue('M' . $row, $debit - $credit);
+                $sheet->getStyle('J' . $row)->getNumberFormat()->setFormatCode($moneyFormat);
+                $sheet->getStyle('L' . $row . ':M' . $row)->getNumberFormat()->setFormatCode($moneyFormat);
+
+                if ($debit - $credit > 0) {
+                    $sheet->getStyle('M' . $row)->applyFromArray(['font' => ['color' => ['rgb' => 'C00000'], 'bold' => true]]);
+                }
             }
+
+            $sheet->getStyle('A' . $row . ':' . $lastCol . $row)->applyFromArray([
+                'borders' => ['allBorders' => ['borderStyle' => Border::BORDER_THIN, 'color' => ['rgb' => 'CCCCCC']]],
+                'alignment' => ['horizontal' => Alignment::HORIZONTAL_RIGHT, 'vertical' => Alignment::VERTICAL_CENTER, 'wrapText' => true],
+            ]);
+            $sheet->getStyle('A' . $row . ':A' . $row)->getFont()->setBold(true);
+            $sheet->getStyle('D' . $row)->applyFromArray([
+                'font' => ['bold' => true],
+                'fill' => ['fillType' => Fill::FILL_SOLID, 'startColor' => ['rgb' => $statusStyles[$entry['status']]['color']]],
+            ]);
+
+            $row++;
         }
 
-        if ($reservations->isEmpty()) {
-            $sheet->mergeCells('A' . $row . ':J' . $row);
-            $sheet->setCellValue('A' . $row, 'لا توجد حجوزات في هذا اليوم');
+        if ($reportRows->isEmpty()) {
+            $sheet->mergeCells('A' . $row . ':' . $lastCol . $row);
+            $sheet->setCellValue('A' . $row, 'لا توجد غرف مسجلة');
             $sheet->getStyle('A' . $row)->applyFromArray([
                 'alignment' => ['horizontal' => Alignment::HORIZONTAL_CENTER, 'vertical' => Alignment::VERTICAL_CENTER],
             ]);
             $row++;
-            $totalsByCurrency['SDG'] = ['debit' => 0, 'credit' => 0];
         }
 
-        // Total rows — one per currency
+        // Total rows — one per currency, for the reservations shown above
         $totalRow = $row - 1;
         foreach ($totalsByCurrency as $currency => $totals) {
             $totalRow = $row;
-            $sheet->mergeCells('A' . $totalRow . ':F' . $totalRow);
+            $sheet->mergeCells('A' . $totalRow . ':H' . $totalRow);
             $sheet->setCellValue('A' . $totalRow, 'الإجمالي');
-            $sheet->setCellValue('G' . $totalRow, $currency);
-            $sheet->setCellValue('H' . $totalRow, $totals['debit']);
-            $sheet->setCellValue('I' . $totalRow, $totals['credit']);
-            $sheet->setCellValue('J' . $totalRow, $totals['debit'] - $totals['credit']);
-            $sheet->getStyle('H' . $totalRow . ':J' . $totalRow)->getNumberFormat()->setFormatCode($moneyFormat);
+            $sheet->setCellValue('I' . $totalRow, $currency);
+            $sheet->setCellValue('J' . $totalRow, $totals['debit']);
+            $sheet->setCellValue('L' . $totalRow, $totals['credit']);
+            $sheet->setCellValue('M' . $totalRow, $totals['debit'] - $totals['credit']);
+            $sheet->getStyle('J' . $totalRow . ':M' . $totalRow)->getNumberFormat()->setFormatCode($moneyFormat);
 
-            $sheet->getStyle('A' . $totalRow . ':J' . $totalRow)->applyFromArray([
+            $sheet->getStyle('A' . $totalRow . ':' . $lastCol . $totalRow)->applyFromArray([
                 'font' => ['bold' => true, 'size' => 12, 'color' => ['rgb' => 'FFFFFF']],
-                'fill' => [
-                    'fillType' => Fill::FILL_SOLID,
-                    'startColor' => ['rgb' => '1F4E78']
-                ],
+                'fill' => ['fillType' => Fill::FILL_SOLID, 'startColor' => ['rgb' => '1F4E78']],
                 'alignment' => ['horizontal' => Alignment::HORIZONTAL_RIGHT, 'vertical' => Alignment::VERTICAL_CENTER],
-                'borders' => [
-                    'allBorders' => [
-                        'borderStyle' => Border::BORDER_THICK,
-                        'color' => ['rgb' => '000000'],
-                    ],
-                ],
+                'borders' => ['allBorders' => ['borderStyle' => Border::BORDER_THICK, 'color' => ['rgb' => '000000']]],
             ]);
             $sheet->getRowDimension($totalRow)->setRowHeight(25);
             $row++;
         }
 
-        // Set column widths for better printing
-        $sheet->getColumnDimension('A')->setWidth(12); // رقم الحجز
-        $sheet->getColumnDimension('B')->setWidth(20); // العميل
-        $sheet->getColumnDimension('C')->setWidth(15); // الهاتف
-        $sheet->getColumnDimension('D')->setWidth(25); // الغرف
-        $sheet->getColumnDimension('E')->setWidth(15); // تاريخ الوصول
-        $sheet->getColumnDimension('F')->setWidth(15); // تاريخ المغادرة
-        $sheet->getColumnDimension('G')->setWidth(10); // العملة
-        $sheet->getColumnDimension('H')->setWidth(16); // المبلغ الإجمالي
-        $sheet->getColumnDimension('I')->setWidth(16); // المبلغ المدفوع
-        $sheet->getColumnDimension('J')->setWidth(16); // المتبقي
+        // Column widths for printing
+        $widths = ['A' => 11, 'B' => 8, 'C' => 14, 'D' => 14, 'E' => 10, 'F' => 28, 'G' => 13,
+                   'H' => 13, 'I' => 8, 'J' => 15, 'K' => 14, 'L' => 15, 'M' => 15];
+        foreach ($widths as $column => $width) {
+            $sheet->getColumnDimension($column)->setWidth($width);
+        }
 
         // Set print area
-        $sheet->getPageSetup()->setPrintArea('A1:J' . $totalRow);
+        $sheet->getPageSetup()->setPrintArea('A1:' . $lastCol . $totalRow);
 
-        $filename = 'reservations_' . $reportDay->format('Y-m-d') . '.xlsx';
+        $filename = 'daily_report_' . $reportDay->format('Y-m-d') . '.xlsx';
 
         $writer = new Xlsx($spreadsheet);
 

@@ -47,6 +47,13 @@ class AvailabilityController extends Controller
 
             $isOccupied = $currentReservation !== null;
 
+            // Departure day has come but the guest hasn't checked out yet. Only flagged so
+            // staff can remind the guest or extend — the room is still bookable from today.
+            $departingReservation = $room->reservations->first(function ($reservation) use ($today) {
+                return $reservation->status === 'checked_in'
+                    && Carbon::parse($reservation->check_out_date)->startOfDay()->lte($today);
+            });
+
             // No currency is chosen yet at search time, so surface both rates
             // and let the reservation-creation step pick one for the whole bill.
             // A room may have no USD rate at all (SDG-only); keep that as null so
@@ -66,6 +73,11 @@ class AvailabilityController extends Controller
                 'total_price_usd' => $priceUsd === null ? null : $priceUsd * $days,
                 'total_price_sdg' => $priceSdg * $days,
                 'current_reservation' => null,
+                'departing_reservation' => $departingReservation ? [
+                    'id' => $departingReservation->id,
+                    'customer_name' => $departingReservation->customer->name ?? 'غير معروف',
+                    'check_out_date' => $departingReservation->check_out_date,
+                ] : null,
                 // Future bookings (starting after today) so staff can see the room
                 // is taken later even though it is free right now. `overlaps` flags
                 // the ones that clash with the searched date range.

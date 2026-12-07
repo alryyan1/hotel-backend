@@ -18,6 +18,14 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class CustomerController extends Controller
 {
+    /** A company's guest list, edited in the customer form */
+    private const GUEST_RULES = [
+        'guests' => 'nullable|array',
+        'guests.*.id' => 'nullable|integer',
+        'guests.*.name' => 'nullable|string|max:255',
+        'guests.*.phone' => 'nullable|string|max:50',
+    ];
+
     public function index(Request $request): JsonResponse
     {
         $query = Customer::query()
@@ -50,7 +58,8 @@ class CustomerController extends Controller
             $query->where(function ($q) use ($search) {
                 $q->where('name', 'like', "%{$search}%")
                     ->orWhere('phone', 'like', "%{$search}%")
-                    ->orWhere('national_id', 'like', "%{$search}%");
+                    ->orWhere('national_id', 'like', "%{$search}%")
+                    ->orWhereHas('guests', fn ($g) => $g->where('name', 'like', "%{$search}%"));
             });
         }
 
@@ -78,12 +87,21 @@ class CustomerController extends Controller
                 'date_of_birth' => 'nullable|date',
                 'gender' => 'nullable|in:male,female',
                 'type' => 'nullable|in:individual,company',
-                'contact_name_1' => 'nullable|string|max:255',
-                'contact_name_2' => 'nullable|string|max:255',
+                ...self::GUEST_RULES,
             ]);
 
-            $customer = Customer::create($validated);
-            return response()->json($customer, 201);
+            if ($duplicate = $this->duplicateCompanyNameError($validated['name'], $validated['type'] ?? null)) {
+                throw ValidationException::withMessages(['name' => $duplicate]);
+            }
+
+            $customer = DB::transaction(function () use ($validated) {
+                $customer = Customer::create(collect($validated)->except('guests')->all());
+                if ($customer->type === 'company') {
+                    $customer->syncGuests($validated['guests'] ?? []);
+                }
+                return $customer;
+            });
+            return response()->json($customer->load('guests'), 201);
         } catch (ValidationException $e) {
             return response()->json(['message' => 'Validation failed', 'errors' => $e->errors()], 422);
         }
@@ -106,15 +124,53 @@ class CustomerController extends Controller
                 'date_of_birth' => 'nullable|date',
                 'gender' => 'nullable|in:male,female',
                 'type' => 'nullable|in:individual,company',
-                'contact_name_1' => 'nullable|string|max:255',
-                'contact_name_2' => 'nullable|string|max:255',
+                ...self::GUEST_RULES,
             ]);
 
-            $customer->update($validated);
-            return response()->json($customer);
+            // Only when the name or type changes, so records that already clash can still be edited
+            $type = $validated['type'] ?? $customer->type;
+            $renamed = trim($validated['name']) !== trim($customer->name) || $type !== $customer->type;
+            if ($renamed && $duplicate = $this->duplicateCompanyNameError($validated['name'], $type, $customer->id)) {
+                throw ValidationException::withMessages(['name' => $duplicate]);
+            }
+
+            DB::transaction(function () use ($customer, $validated) {
+                $customer->update(collect($validated)->except('guests')->all());
+                // Sent only by the customer form; other callers leave the list untouched
+                if ($customer->type === 'company' && array_key_exists('guests', $validated)) {
+                    $customer->syncGuests($validated['guests'] ?? []);
+                }
+            });
+            return response()->json($customer->fresh()->load('guests'));
         } catch (ValidationException $e) {
             return response()->json(['message' => 'Validation failed', 'errors' => $e->errors()], 422);
         }
+    }
+
+    /**
+     * A company has one customer record, so all its bookings share one statement
+     * (كشف حساب). Two people may share a name, but a name that is — or would
+     * clash with — a company's name may not be added again.
+     */
+    private function duplicateCompanyNameError(string $name, ?string $type, ?int $ignoreId = null): ?string
+    {
+        $normalized = mb_strtolower(preg_replace('/\s+/u', ' ', trim($name)));
+
+        $match = Customer::withTrashed()
+            ->when($ignoreId, fn ($q) => $q->where('id', '<>', $ignoreId))
+            ->when($type !== 'company', fn ($q) => $q->where('type', 'company'))
+            ->get(['id', 'name', 'type', 'deleted_at'])
+            ->first(fn ($c) => mb_strtolower(preg_replace('/\s+/u', ' ', trim($c->name))) === $normalized);
+
+        if (!$match) {
+            return null;
+        }
+
+        $isCompany = $match->type === 'company';
+
+        return $match->deleted_at
+            ? ($isCompany ? 'توجد شركة محذوفة' : 'يوجد عميل محذوف') . " بنفس الاسم \"{$match->name}\" — قم باستعادته من العملاء المحذوفين بدل إضافته من جديد"
+            : ($isCompany ? 'توجد شركة مسجلة' : 'يوجد عميل مسجل') . " مسبقاً بنفس الاسم \"{$match->name}\" — اختره بدل إضافته من جديد ليبقى كشف الحساب موحداً";
     }
 
     /**
@@ -538,8 +594,9 @@ class CustomerController extends Controller
 
         $customerInfo = [
             'الاسم: ' . $customer->name,
-            ($customer->type === 'company' && $customer->contact_name_1) ? 'العميل 1: ' . $customer->contact_name_1 : null,
-            ($customer->type === 'company' && $customer->contact_name_2) ? 'العميل 2: ' . $customer->contact_name_2 : null,
+            ($customer->type === 'company' && $customer->guests->isNotEmpty())
+                ? 'النزلاء: ' . $customer->guests->pluck('name')->implode('، ')
+                : null,
             $customer->phone ? 'الهاتف: ' . $customer->phone : null,
             $customer->national_id ? ($customer->type === 'company' ? 'السجل التجاري: ' : 'الرقم الوطني: ') . $customer->national_id : null,
         ];
@@ -625,6 +682,12 @@ class CustomerController extends Controller
             $printedDescription = $entry['description'];
             if ($entry['type'] === 'reservation' && !empty($entry['period'])) {
                 $printedDescription .= "\n" . $entry['period'];
+            }
+            if (!empty($entry['guests'])) {
+                $printedDescription .= "\nالنزلاء: " . implode('، ', array_map(
+                    fn ($g) => $g['name'] . ($g['checked_in_at'] ? " ({$g['checked_in_at']} → " . ($g['checked_out_at'] ?? 'مقيم') . ')' : ''),
+                    $entry['guests']
+                ));
             }
             // No separate rooms/method column — the room is already in a booking's
             // description, so only a payment's method needs adding here.
@@ -1085,6 +1148,13 @@ class CustomerController extends Controller
                         'rate'           => $transaction->rate !== null ? (float) $transaction->rate : null,
                         'is_extension'   => $isExtension,
                         'operation_type' => $operationType,
+                        // Company bookings: who stayed, shown under the booking row
+                        'guests'         => $operationType ? [] : $reservation->guests->map(fn ($g) => [
+                            'name'           => $g->name,
+                            'stay_status'    => $g->stay_status,
+                            'checked_in_at'  => $g->checked_in_at?->format('d/m/Y'),
+                            'checked_out_at' => $g->checked_out_at?->format('d/m/Y'),
+                        ])->all(),
                         'notes'          => $transaction->notes,
                         'debit'          => $transaction->amount,
                         'credit'         => 0,

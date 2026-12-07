@@ -66,7 +66,7 @@ class Reservation extends Model
     ];
 
     // Old rooms stay visible after a transfer, whichever endpoint returns the reservation
-    protected $with = ['transferredRooms'];
+    protected $with = ['transferredRooms', 'guests'];
 
     public function customer(): BelongsTo
     {
@@ -139,5 +139,14 @@ class Reservation extends Model
     public function services(): HasMany
     {
         return $this->hasMany(ReservationService::class);
+    }
+
+    /**
+     * People staying under a company reservation. With more than one, each checks
+     * in and out on their own; with one (or none) the reservation works as usual.
+     */
+    public function guests(): HasMany
+    {
+        return $this->hasMany(ReservationGuest::class)->orderBy('id');
     }
 }

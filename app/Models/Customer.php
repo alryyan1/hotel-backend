@@ -56,9 +56,67 @@ class Customer extends Model
         'document_path',
     ];
 
+    // A company's guest list goes wherever the company does (lists, reservations, ledger)
+    protected $with = ['guests'];
+
     public function reservations(): HasMany
     {
         return $this->hasMany(Reservation::class);
+    }
+
+    /**
+     * Company only: the people it books rooms for. Replaces contact_name_1/2.
+     */
+    public function guests(): HasMany
+    {
+        return $this->hasMany(CompanyGuest::class)->orderBy('id');
+    }
+
+    /**
+     * Add a name booked for this company to its guest list, unless it is already there.
+     */
+    public function rememberGuest(string $name, ?string $phone = null): void
+    {
+        $name = trim($name);
+        if ($this->type !== 'company' || $name === '') {
+            return;
+        }
+
+        $existing = $this->guests()->get()
+            ->first(fn ($g) => mb_strtolower(trim($g->name)) === mb_strtolower($name));
+
+        if (!$existing) {
+            $this->guests()->create(['name' => $name, 'phone' => $phone]);
+        } elseif ($phone && !$existing->phone) {
+            $existing->update(['phone' => $phone]);
+        }
+    }
+
+    /**
+     * Replace the company's guest list with the one submitted from the customer form.
+     *
+     * @param array<int, array{id?: int|null, name: string, phone?: string|null}> $guests
+     */
+    public function syncGuests(array $guests): void
+    {
+        $keep = [];
+        foreach ($guests as $guest) {
+            $name = trim($guest['name'] ?? '');
+            if ($name === '') {
+                continue;
+            }
+            $attributes = ['name' => $name, 'phone' => ($guest['phone'] ?? null) ?: null];
+            $row = !empty($guest['id']) ? $this->guests()->find($guest['id']) : null;
+            if ($row) {
+                $row->update($attributes);
+            } else {
+                $row = $this->guests()->create($attributes);
+            }
+            $keep[] = $row->id;
+        }
+
+        $this->guests()->whereNotIn('id', $keep)->delete();
+        $this->unsetRelation('guests');
     }
 
     public function payments(): HasMany
