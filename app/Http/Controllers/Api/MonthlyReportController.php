@@ -21,8 +21,9 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 /**
  * Monthly reservations report (التقرير الشهري): one row per day of the month with
  * occupied / vacant apartments, occupancy rate, and amounts in SDG and USD on their
- * actual dates: stay charges spread over the nights they cover, payments on the day
- * they were received, remaining = that day's charges − that day's payments.
+ * actual dates: stay charges spread over the nights they cover and accumulated from
+ * the 1st of the month (bookings so far), payments on the day they were received,
+ * remaining = bookings so far − payments so far.
  * Amounts come from reservation transactions (same source as كشف الحساب).
  */
 class MonthlyReportController extends Controller
@@ -312,16 +313,20 @@ class MonthlyReportController extends Controller
             'total' => $zero(), 'paid' => $zero(), 'remaining' => $zero(),
         ];
 
+        // Bookings total is cumulative: everything charged from the 1st up to that day.
+        // Paid stays per day; remaining = bookings so far − paid so far (balance as of that day).
         foreach ($days as $day) {
             $occupied = min(count($day['rooms']), $totalRooms);
+            $cumulative = [];
             $remaining = [];
             foreach (self::CURRENCIES as $c) {
-                $day['total'][$c] = round($day['total'][$c], 2);
-                $remaining[$c] = round($day['total'][$c] - $day['paid'][$c], 2);
                 $totals['total'][$c] += $day['total'][$c];
                 $totals['paid'][$c] += $day['paid'][$c];
-                $totals['remaining'][$c] += $remaining[$c];
+                $cumulative[$c] = round($totals['total'][$c], 2);
+                $remaining[$c] = round($totals['total'][$c] - $totals['paid'][$c], 2);
+                $totals['remaining'][$c] = $remaining[$c];
             }
+            $day['total'] = $cumulative;
             $totals['occupied'] += $occupied;
             $totals['vacant'] += $totalRooms - $occupied;
 
