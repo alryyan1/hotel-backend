@@ -53,7 +53,7 @@ class MergeGuestsIntoCompany extends Command
             ])->all()
         );
 
-        if (!$this->option('force') && !$this->confirm('سيتم نقل كل ما سبق إلى كشف حساب الشركة وحذف العملاء الأفراد (حذف مؤقت قابل للاستعادة). متابعة؟')) {
+        if (!$this->option('force') && !$this->confirmed('سيتم نقل كل ما سبق إلى كشف حساب الشركة وحذف السجلات المدمجة (حذف مؤقت قابل للاستعادة). متابعة؟ اكتب yes أو نعم')) {
             $this->info('تم الإلغاء.');
             return self::SUCCESS;
         }
@@ -106,6 +106,18 @@ class MergeGuestsIntoCompany extends Command
 
         $kind = $isDuplicateCompany ? 'نسخة مكررة من الشركة' : 'نزيل';
         $this->line("  ✓ {$customer->name} (#{$customer->id}, {$kind}) — {$reservationIds->count()} حجز");
+    }
+
+    /**
+     * Laravel's confirm() rejects "yes" typed in an RTL / non-UTF-8 Windows console,
+     * where the input arrives with invisible direction marks — strip them first.
+     */
+    private function confirmed(string $question): bool
+    {
+        $answer = (string) $this->ask($question, 'no');
+        $answer = mb_strtolower(trim(preg_replace('/[^\p{L}]/u', '', $answer) ?? ''));
+
+        return in_array($answer, ['y', 'yes', 'نعم', 'ن'], true);
     }
 
     /** "اللجنه  العليا " and "اللجنه العليا" are the same company */
