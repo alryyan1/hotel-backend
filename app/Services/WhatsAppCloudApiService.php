@@ -247,6 +247,53 @@ class WhatsAppCloudApiService
     }
 
     /**
+     * Morning message to the cleaning supervisor(s) (event "cleaning_supervisor"):
+     * the rooms that are empty and ready today. Template "available_rooms_supervisor"
+     * with {{1}} date, {{2}} count, {{3}} room numbers — template params can't hold
+     * line breaks, so the rooms are one comma-separated line. Falls back to free text.
+     */
+    public function sendAvailableRoomsToSupervisor(): array
+    {
+        $numbers = WhatsAppNotificationNumber::where('event', 'cleaning_supervisor')->pluck('phone');
+
+        if ($numbers->isEmpty()) {
+            return ['success' => true, 'sent' => 0, 'recipients' => 0, 'results' => []];
+        }
+
+        $rooms = app(AvailableRoomsService::class)->availableRooms();
+        $date = now()->format('d/m/Y');
+        $count = (string) $rooms->count();
+        $roomList = $rooms->isNotEmpty() ? $rooms->pluck('number')->implode('، ') : 'لا توجد شقق متاحة';
+
+        $message = "🧹 *الشقق المتاحة اليوم {$date}*\n\n"
+            . "عدد الشقق المتاحة: {$count}\n"
+            . "أرقام الشقق: {$roomList}\n\n"
+            . "يرجى متابعة جاهزية الشقق.\n"
+            . "*NOVA SUITES*";
+
+        $results = [];
+        foreach ($numbers as $phone) {
+            $result = $this->sendTemplateMessage($phone, 'available_rooms_supervisor', 'ar', [$date, $count, $roomList]);
+
+            if (!$result['success']) {
+                Log::warning("WhatsAppCloudApiService: available_rooms_supervisor template failed for {$phone}, falling back to free text.", [
+                    'error' => $result['error'] ?? null,
+                ]);
+                $result = $this->sendTextMessage($phone, $message);
+            }
+
+            $results[] = $result;
+        }
+
+        return [
+            'success' => true,
+            'sent' => count(array_filter($results, fn ($r) => $r['success'])),
+            'recipients' => $numbers->count(),
+            'results' => $results,
+        ];
+    }
+
+    /**
      * Fan the same template out to the extra numbers configured in settings for
      * a given event (e.g. management getting a copy of every confirmation).
      * Failures here are logged but never affect the customer-facing send result.

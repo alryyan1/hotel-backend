@@ -9,7 +9,7 @@ use Illuminate\Validation\Rule;
 
 class WhatsAppNotificationNumberController extends Controller
 {
-    private const EVENTS = ['confirmation', 'cancellation', 'cleaning', 'arrivals_report', 'departures_report', 'service_request'];
+    private const EVENTS = ['confirmation', 'cancellation', 'cleaning', 'arrivals_report', 'departures_report', 'service_request', 'cleaning_supervisor'];
 
     public function index(Request $request)
     {

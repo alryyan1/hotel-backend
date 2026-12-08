@@ -155,6 +155,18 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('cleaning-notifications/{cleaningNotification}/complete', [\App\Http\Controllers\Api\CleaningNotificationController::class, 'complete']);
     Route::post('cleaning-notifications/{cleaningNotification}/dismiss', [\App\Http\Controllers\Api\CleaningNotificationController::class, 'dismiss']);
 
+    // Cleaning staff, cleaning log (who cleaned which room, supervisor rating) and
+    // the cleaning supervisor's available-rooms message
+    Route::apiResource('cleaning-staff', \App\Http\Controllers\Api\CleaningStaffController::class)
+        ->only(['index', 'store', 'update', 'destroy'])
+        ->parameters(['cleaning-staff' => 'cleaningStaff']);
+    Route::get('cleaning-records/summary', [\App\Http\Controllers\Api\CleaningRecordController::class, 'summary']);
+    Route::get('cleaning-records/available-rooms', [\App\Http\Controllers\Api\CleaningRecordController::class, 'availableRooms']);
+    Route::post('cleaning-records/send-available-rooms', [\App\Http\Controllers\Api\CleaningRecordController::class, 'sendAvailableRooms']);
+    Route::get('cleaning-records', [\App\Http\Controllers\Api\CleaningRecordController::class, 'index']);
+    Route::post('cleaning-records', [\App\Http\Controllers\Api\CleaningRecordController::class, 'store']);
+    Route::put('cleaning-records/{cleaningRecord}/ratings', [\App\Http\Controllers\Api\CleaningRecordController::class, 'rate']);
+
     // Contest Participants
     Route::get('contest-participants', [\App\Http\Controllers\ContestController::class, 'index']);
     Route::post('contest-draw', [\App\Http\Controllers\ContestController::class, 'draw']);
