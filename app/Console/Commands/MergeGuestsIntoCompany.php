@@ -41,9 +41,10 @@ class MergeGuestsIntoCompany extends Command
 
         $this->info("الشركة: {$company->name} (#{$company->id})");
         $this->table(
-            ['#', 'الاسم', 'الهاتف', 'الحجوزات', 'الدفعات', 'الحركات'],
+            ['#', 'النوع', 'الاسم', 'الهاتف', 'الحجوزات', 'الدفعات', 'الحركات'],
             $sources->map(fn (Customer $c) => [
                 $c->id,
+                $c->type === 'company' ? 'شركة مكررة' : 'نزيل',
                 $c->name,
                 $c->phone,
                 DB::table('reservations')->where('customer_id', $c->id)->count(),
@@ -71,9 +72,18 @@ class MergeGuestsIntoCompany extends Command
     private function mergeOne(Customer $company, Customer $customer): void
     {
         $reservationIds = DB::table('reservations')->where('customer_id', $customer->id)->pluck('id');
+        $isDuplicateCompany = $customer->type === 'company';
+
+        // A duplicate company's guest list joins the kept company's list
+        if ($isDuplicateCompany) {
+            foreach ($customer->guests as $guest) {
+                $company->rememberGuest($guest->name, $guest->phone);
+            }
+        }
 
         // Name the guest on each moved reservation, so the company statement shows who stayed
-        foreach ($reservationIds as $reservationId) {
+        // (a duplicate company's reservations already carry their guests)
+        foreach ($isDuplicateCompany ? [] : $reservationIds as $reservationId) {
             if (!ReservationGuest::where('reservation_id', $reservationId)->exists()) {
                 ReservationGuest::create([
                     'reservation_id' => $reservationId,
@@ -89,21 +99,45 @@ class MergeGuestsIntoCompany extends Command
         DB::table('transactions')->where('customer_id', $customer->id)->update(['customer_id' => $company->id]);
         DB::table('customer_documents')->where('customer_id', $customer->id)->update(['customer_id' => $company->id]);
 
-        $company->rememberGuest($customer->name, $customer->phone);
+        if (!$isDuplicateCompany) {
+            $company->rememberGuest($customer->name, $customer->phone);
+        }
         $customer->delete();
 
-        $this->line("  ✓ {$customer->name} (#{$customer->id}) — {$reservationIds->count()} حجز");
+        $kind = $isDuplicateCompany ? 'نسخة مكررة من الشركة' : 'نزيل';
+        $this->line("  ✓ {$customer->name} (#{$customer->id}, {$kind}) — {$reservationIds->count()} حجز");
+    }
+
+    /** "اللجنه  العليا " and "اللجنه العليا" are the same company */
+    private function normalizeName(?string $name): string
+    {
+        return mb_strtolower(preg_replace('/\s+/u', ' ', trim((string) $name)));
+    }
+
+    /** Other company records carrying exactly the same name — duplicates to fold in */
+    private function duplicateCompanies(Customer $company)
+    {
+        $name = $this->normalizeName($company->name);
+
+        return Customer::where('type', 'company')->where('id', '!=', $company->id)->get()
+            ->filter(fn ($c) => $this->normalizeName($c->name) === $name)
+            ->values();
     }
 
     private function findCompany(string $key): ?Customer
     {
         $matches = Customer::where('type', 'company')
             ->where(fn ($q) => ctype_digit($key) ? $q->where('id', (int) $key) : $q->where('name', 'like', "%{$key}%"))
+            ->orderBy('id')
             ->get();
 
         if ($matches->isEmpty()) {
             $this->error("لا توجد شركة مطابقة لـ \"{$key}\".");
             return null;
+        }
+        // Same company entered several times: keep the oldest record, the rest are merged into it
+        if ($matches->map(fn ($c) => $this->normalizeName($c->name))->unique()->count() === 1) {
+            return $matches->first();
         }
         if ($matches->count() > 1) {
             $this->error('أكثر من شركة مطابقة، استخدم الرقم بدل الاسم:');
@@ -120,10 +154,14 @@ class MergeGuestsIntoCompany extends Command
         $ids = collect($this->argument('customers'))->map(fn ($id) => (int) $id)->filter();
 
         if ($this->option('from-guest-list')) {
-            $names = $company->guests->map(fn ($g) => mb_strtolower(trim($g->name)))->filter()->all();
+            // Guest names from the company and from all its duplicate records
+            $names = DB::table('company_guests')
+                ->whereIn('customer_id', $this->duplicateCompanies($company)->pluck('id')->push($company->id))
+                ->pluck('name')
+                ->map(fn ($n) => $this->normalizeName($n))->filter()->unique()->all();
             $ids = $ids->merge(
-                Customer::where('type', '!=', 'company')->orWhereNull('type')->get()
-                    ->filter(fn ($c) => in_array(mb_strtolower(trim($c->name)), $names, true))
+                Customer::where(fn ($q) => $q->where('type', '!=', 'company')->orWhereNull('type'))->get()
+                    ->filter(fn ($c) => in_array($this->normalizeName($c->name), $names, true))
                     ->pluck('id')
             );
         }
@@ -140,8 +178,10 @@ class MergeGuestsIntoCompany extends Command
             $this->warn('أرقام غير موجودة: ' . $missing->implode(', '));
         }
 
-        return $customers
-            ->reject(fn ($c) => $c->id === $company->id || $c->type === 'company')
-            ->values();
+        $individuals = $customers->reject(fn ($c) => $c->id === $company->id || $c->type === 'company');
+
+        // Duplicate records of the same company go first, so their guest lists are
+        // in place before --from-guest-list individuals are matched against them
+        return $this->duplicateCompanies($company)->concat($individuals)->values();
     }
 }
