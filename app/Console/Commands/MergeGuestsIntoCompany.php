@@ -120,10 +120,20 @@ class MergeGuestsIntoCompany extends Command
         return in_array($answer, ['y', 'yes', 'نعم', 'ن'], true);
     }
 
-    /** "اللجنه  العليا " and "اللجنه العليا" are the same company */
+    /**
+     * Spelling variants of one name compare equal: "اللجنة العليا" = "اللجنه  العليا" =
+     * "اللجنه العلیا". Ta marbuta/ha, hamza forms of alef, alef maqsura/ya, diacritics,
+     * tatweel and extra spaces are ignored.
+     */
     private function normalizeName(?string $name): string
     {
-        return mb_strtolower(preg_replace('/\s+/u', ' ', trim((string) $name)));
+        $name = preg_replace('/[\x{064B}-\x{065F}\x{0670}\x{0640}\x{200E}\x{200F}]/u', '', (string) $name);
+        $name = strtr($name, [
+            'ة' => 'ه', 'أ' => 'ا', 'إ' => 'ا', 'آ' => 'ا', 'ٱ' => 'ا',
+            'ى' => 'ي', 'ی' => 'ي', 'ؤ' => 'و', 'ئ' => 'ي',
+        ]);
+
+        return mb_strtolower(preg_replace('/\s+/u', ' ', trim($name)));
     }
 
     /** Other company records carrying exactly the same name — duplicates to fold in */
@@ -138,10 +148,13 @@ class MergeGuestsIntoCompany extends Command
 
     private function findCompany(string $key): ?Customer
     {
-        $matches = Customer::where('type', 'company')
-            ->where(fn ($q) => ctype_digit($key) ? $q->where('id', (int) $key) : $q->where('name', 'like', "%{$key}%"))
-            ->orderBy('id')
-            ->get();
+        // Matched in PHP, not SQL LIKE, so "اللجنة" also finds "اللجنه"
+        $needle = $this->normalizeName($key);
+        $matches = Customer::where('type', 'company')->orderBy('id')->get()
+            ->filter(fn ($c) => ctype_digit($key)
+                ? $c->id === (int) $key
+                : str_contains($this->normalizeName($c->name), $needle))
+            ->values();
 
         if ($matches->isEmpty()) {
             $this->error("لا توجد شركة مطابقة لـ \"{$key}\".");
