@@ -1675,7 +1675,9 @@ class ReservationController extends Controller
         }, 200, [
             'Content-Type' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
             'Content-Disposition' => 'attachment; filename="' . $filename . '"',
-            'Cache-Control' => 'max-age=0',
+            // Never reuse an old copy: payments made since must show on every download
+            'Cache-Control' => 'no-store, no-cache, must-revalidate, max-age=0',
+            'Pragma' => 'no-cache',
         ]);
     }
 
@@ -1929,6 +1931,25 @@ class ReservationController extends Controller
         $pdf->SetFont('arial', '', 10);
         $pdf->Cell(0, 7, 'التاريخ: ' . $invoiceDate, 0, 1, 'R');
 
+        // A company's name goes once above the table; the rows list the booking's
+        // own guests instead of repeating the company name on every line.
+        $isCompany = ($reservation->customer->type ?? null) === 'company';
+        if ($isCompany) {
+            $pdf->SetFont('arial', 'B', 11);
+            $pdf->Cell(0, 7, 'الشركة: ' . $guestName, 0, 1, 'R');
+            $pdf->SetFont('arial', '', 10);
+            $guestNames = $reservation->guests->pluck('name')->filter()->implode('، ');
+            // Bookings made before per-booking guests existed show the company's
+            // old العميل 1 / العميل 2 contacts (columns kept for exactly this)
+            if ($guestNames === '') {
+                $guestNames = collect([$reservation->customer->contact_name_1, $reservation->customer->contact_name_2])
+                    ->map(fn ($name) => trim((string) $name))
+                    ->filter()
+                    ->implode('، ');
+            }
+            $guestName = $guestNames !== '' ? $guestNames : '-';
+        }
+
         $pdf->Ln(3);
 
         // Invoice Table Header — matches the printed-invoice layout: room number,
@@ -1948,21 +1969,23 @@ class ReservationController extends Controller
         $pdf->Cell($colRoom, 8, 'رقم الشقة', 1, 0, 'C', true);
         $pdf->Cell($colCheckIn, 8, 'تاريخ الوصول', 1, 0, 'C', true);
         $pdf->Cell($colCheckOut, 8, 'تاريخ المغادرة', 1, 0, 'C', true);
-        $pdf->Cell($colGuest, 8, 'اسم العميل', 1, 0, 'C', true);
+        $pdf->Cell($colGuest, 8, $isCompany ? 'أسماء النزلاء' : 'اسم العميل', 1, 0, 'C', true);
         $pdf->Cell($colDays, 8, 'عدد الأيام', 1, 0, 'C', true);
         $pdf->Cell($colPrice, 8, 'سعر اليوم', 1, 0, 'C', true);
         $pdf->Cell($colTotal, 8, 'الإجمالي', 1, 1, 'C', true);
 
         // Invoice Items
         $pdf->SetFont('arial', '', 9);
+        // Several guest names may wrap, so each row grows to fit the names cell
+        $rowHeight = max(7, $pdf->getNumLines($guestName, $colGuest) * 5);
         foreach ($roomDetails as $room) {
-            $pdf->Cell($colRoom, 7, $room['room_number'], 1, 0, 'C');
-            $pdf->Cell($colCheckIn, 7, $room['check_in'], 1, 0, 'C');
-            $pdf->Cell($colCheckOut, 7, $room['check_out'], 1, 0, 'C');
-            $pdf->Cell($colGuest, 7, $guestName, 1, 0, 'C');
-            $pdf->Cell($colDays, 7, $room['days'], 1, 0, 'C');
-            $pdf->Cell($colPrice, 7, number_format($room['price_per_day'], 0, '.', '.'), 1, 0, 'C');
-            $pdf->Cell($colTotal, 7, number_format($room['total'], 0, '.', '.'), 1, 1, 'C');
+            $pdf->Cell($colRoom, $rowHeight, $room['room_number'], 1, 0, 'C');
+            $pdf->Cell($colCheckIn, $rowHeight, $room['check_in'], 1, 0, 'C');
+            $pdf->Cell($colCheckOut, $rowHeight, $room['check_out'], 1, 0, 'C');
+            $pdf->MultiCell($colGuest, $rowHeight, $guestName, 1, 'C', false, 0, '', '', true, 0, false, true, $rowHeight, 'M');
+            $pdf->Cell($colDays, $rowHeight, $room['days'], 1, 0, 'C');
+            $pdf->Cell($colPrice, $rowHeight, number_format($room['price_per_day'], 0, '.', '.'), 1, 0, 'C');
+            $pdf->Cell($colTotal, $rowHeight, number_format($room['total'], 0, '.', '.'), 1, 1, 'C');
         }
 
         // Total Row
