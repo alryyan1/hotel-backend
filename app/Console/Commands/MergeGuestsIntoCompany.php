@@ -81,15 +81,21 @@ class MergeGuestsIntoCompany extends Command
             }
         }
 
-        // Name the guest on each moved reservation, so the company statement shows who stayed
-        // (a duplicate company's reservations already carry their guests)
-        foreach ($isDuplicateCompany ? [] : $reservationIds as $reservationId) {
-            if (!ReservationGuest::where('reservation_id', $reservationId)->exists()) {
-                ReservationGuest::create([
-                    'reservation_id' => $reservationId,
-                    'name' => $customer->name,
-                    'phone' => $customer->phone,
-                ]);
+        // Name the guests on each moved reservation, so the company statement shows who
+        // stayed: an individual is the guest; a duplicate company record's guests are its
+        // العميل 1 / العميل 2 (older records) — reservations that already carry guests keep them
+        $guestsForReservation = $isDuplicateCompany
+            ? collect([$customer->contact_name_1, $customer->contact_name_2])
+                ->map(fn ($n) => trim((string) $n))->filter()
+                ->map(fn ($n) => ['name' => $n, 'phone' => null])->values()->all()
+            : [['name' => $customer->name, 'phone' => $customer->phone]];
+
+        foreach ($reservationIds as $reservationId) {
+            if (ReservationGuest::where('reservation_id', $reservationId)->exists()) {
+                continue;
+            }
+            foreach ($guestsForReservation as $guest) {
+                ReservationGuest::create(['reservation_id' => $reservationId] + $guest);
             }
         }
 
