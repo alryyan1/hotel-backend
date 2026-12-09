@@ -17,6 +17,9 @@ class WhatsAppCloudApiService
     /** Used when hotel settings don't name a confirmation template. */
     public const DEFAULT_CONFIRMATION_TEMPLATE = 'booking_confirmation_branch1';
 
+    /** Morning available-apartments message to the cleaning supervisor ({{1}} date, {{2}} count, {{3}} numbers). */
+    public const CLEANING_DAILY_REPORT_TEMPLATE = 'cleaning_daily_report_staff';
+
     private string $baseUrl;
     private string $apiVersion;
     private ?string $phoneNumberId;
@@ -248,7 +251,7 @@ class WhatsAppCloudApiService
 
     /**
      * Morning message to the cleaning supervisor(s) (event "cleaning_supervisor"):
-     * the rooms that are empty and ready today. Template "available_rooms_supervisor"
+     * the rooms that are empty and ready today. Template "cleaning_daily_report_staff"
      * with {{1}} date, {{2}} count, {{3}} room numbers — template params can't hold
      * line breaks, so the rooms are one comma-separated line. Falls back to free text.
      */
@@ -265,18 +268,18 @@ class WhatsAppCloudApiService
         $count = (string) $rooms->count();
         $roomList = $rooms->isNotEmpty() ? $rooms->pluck('number')->implode('، ') : 'لا توجد شقق متاحة';
 
-        $message = "🧹 *الشقق المتاحة اليوم {$date}*\n\n"
-            . "عدد الشقق المتاحة: {$count}\n"
-            . "أرقام الشقق: {$roomList}\n\n"
-            . "يرجى متابعة جاهزية الشقق.\n"
-            . "*NOVA SUITES*";
+        $message = "🔔 *تقرير النظافة اليومي | NOVA SUITES*\n\n"
+            . "التاريخ: {$date}\n"
+            . "الشقق الخالية حالياً ({$count}): {$roomList}\n\n"
+            . "يرجى مراجعة جاهزية هذه الشقق وتحديث حالتها في النظام.\n\n"
+            . "*شكراً لتعاونكم.*";
 
         $results = [];
         foreach ($numbers as $phone) {
-            $result = $this->sendTemplateMessage($phone, 'available_rooms_supervisor', 'ar', [$date, $count, $roomList]);
+            $result = $this->sendTemplateMessage($phone, self::CLEANING_DAILY_REPORT_TEMPLATE, 'ar', [$date, $count, $roomList]);
 
             if (!$result['success']) {
-                Log::warning("WhatsAppCloudApiService: available_rooms_supervisor template failed for {$phone}, falling back to free text.", [
+                Log::warning('WhatsAppCloudApiService: ' . self::CLEANING_DAILY_REPORT_TEMPLATE . " template failed for {$phone}, falling back to free text.", [
                     'error' => $result['error'] ?? null,
                 ]);
                 $result = $this->sendTextMessage($phone, $message);
@@ -623,6 +626,36 @@ class WhatsAppCloudApiService
             return ['success' => false, 'error' => $errorMessage, 'data' => $responseData];
         } catch (\Exception $e) {
             Log::error('WhatsAppCloudApiService createTemplate Exception: ' . $e->getMessage());
+            return ['success' => false, 'error' => $e->getMessage()];
+        }
+    }
+
+    /**
+     * Deletes a message template (all its languages) by name.
+     */
+    public function deleteTemplate(string $name): array
+    {
+        if (!$this->accessToken || !$this->wabaId) {
+            Log::error('WhatsAppCloudApiService: Access token or WABA ID not configured.');
+            return ['success' => false, 'error' => 'WhatsApp Cloud API service not configured.'];
+        }
+
+        $endpoint = "{$this->baseUrl}/{$this->apiVersion}/{$this->wabaId}/message_templates";
+
+        try {
+            $response = Http::withToken($this->accessToken)->delete($endpoint . '?' . http_build_query(['name' => $name]));
+            $responseData = $response->json();
+
+            if ($response->successful()) {
+                return ['success' => true, 'data' => $responseData];
+            }
+
+            $errorMessage = $responseData['error']['error_user_msg'] ?? $responseData['error']['message'] ?? 'Failed to delete template.';
+            Log::error("WhatsAppCloudApiService: {$errorMessage}", ['response' => $responseData]);
+
+            return ['success' => false, 'error' => $errorMessage, 'data' => $responseData];
+        } catch (\Exception $e) {
+            Log::error('WhatsAppCloudApiService deleteTemplate Exception: ' . $e->getMessage());
             return ['success' => false, 'error' => $e->getMessage()];
         }
     }

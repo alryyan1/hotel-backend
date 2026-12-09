@@ -17,8 +17,8 @@ class CleaningNotificationController extends Controller
         $query = CleaningNotification::with(['room', 'reservation.customer'])
             ->orderBy('created_at', 'desc');
 
-        // Filter by status
-        if ($request->has('status')) {
+        // Filter by status ("all" = every status)
+        if ($request->has('status') && $request->status !== 'all') {
             $query->where('status', $request->status);
         }
 
@@ -42,7 +42,11 @@ class CleaningNotificationController extends Controller
     public function count(): JsonResponse
     {
         $count = CleaningNotification::where('status', 'pending')->count();
-        return response()->json(['count' => $count]);
+        $completedToday = CleaningNotification::where('status', 'completed')
+            ->whereDate('completed_at', today())
+            ->count();
+
+        return response()->json(['count' => $count, 'completed_today' => $completedToday]);
     }
 
     /**

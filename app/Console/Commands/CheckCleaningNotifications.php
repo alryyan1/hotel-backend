@@ -3,83 +3,81 @@
 namespace App\Console\Commands;
 
 use App\Models\CleaningNotification;
+use App\Models\CleaningRecord;
 use App\Models\Room;
-use App\Models\Reservation;
-use Illuminate\Console\Command;
 use Carbon\Carbon;
+use Illuminate\Console\Command;
 
+/**
+ * Periodic cleaning for occupied apartments: once two days have passed since the
+ * last cleaning (or since check-in when it was never cleaned during the stay),
+ * a "periodic" alert is raised. Idempotent — safe to run every hour, so a missed
+ * run catches up instead of skipping the room until the next even day.
+ */
 class CheckCleaningNotifications extends Command
 {
-    /**
-     * The name and signature of the console command.
-     *
-     * @var string
-     */
+    private const INTERVAL_DAYS = 2;
+
     protected $signature = 'cleaning:check-notifications';
 
-    /**
-     * The console command description.
-     *
-     * @var string
-     */
-    protected $description = 'Check for rooms that need cleaning notifications (every 2 days for occupied rooms)';
+    protected $description = 'Raise periodic cleaning alerts for occupied rooms (every 2 days since the last cleaning)';
 
-    /**
-     * Execute the console command.
-     */
-    public function handle()
+    public function handle(): int
     {
-        $this->info('Checking for cleaning notifications...');
+        $today = today();
 
-        // Get all rooms with their active reservations
-        $rooms = Room::with(['reservations' => function($query) {
+        // Rooms with a guest in house. No check-out upper bound: a guest who
+        // stayed past the check-out date still needs the room cleaned.
+        $rooms = Room::with(['reservations' => function ($query) use ($today) {
             $query->wherePivotNull('transferred_at')
                 ->where('reservations.status', 'checked_in')
-                ->where('reservations.check_in_date', '<=', now()->toDateString())
-                ->where('reservations.check_out_date', '>=', now()->toDateString());
+                ->where('reservations.check_in_date', '<=', $today->toDateString())
+                ->orderByDesc('reservations.check_in_date');
         }])->get();
 
-        $notificationsCreated = 0;
+        $created = 0;
 
         foreach ($rooms as $room) {
-            // Get the current active reservation for this room
-            $activeReservation = $room->reservations->first();
-            
-            // Skip if room doesn't have an active reservation
-            if (!$activeReservation) {
+            $reservation = $room->reservations->first();
+            if (!$reservation) {
                 continue;
             }
 
-            // Calculate days since check-in
-            $checkInDate = Carbon::parse($activeReservation->check_in_date);
-            $daysSinceCheckIn = $checkInDate->diffInDays(now());
-
-            // Check if it's been 2 days or more, and it's a multiple of 2 days (every 2 days)
-            if ($daysSinceCheckIn >= 2 && $daysSinceCheckIn % 2 == 0) {
-                // Check if we already have a pending periodic notification for this room created today
-                $existingNotification = CleaningNotification::where('room_id', $room->id)
-                    ->where('type', 'periodic')
-                    ->where('status', 'pending')
-                    ->whereDate('created_at', today())
-                    ->first();
-
-                if (!$existingNotification) {
-                    // Create periodic cleaning notification
-                    CleaningNotification::create([
-                        'room_id' => $room->id,
-                        'reservation_id' => $activeReservation->id,
-                        'type' => 'periodic',
-                        'status' => 'pending',
-                        'notified_at' => now(),
-                    ]);
-
-                    $notificationsCreated++;
-                    $this->info("Created periodic cleaning notification for Room #{$room->number} (occupied for {$daysSinceCheckIn} days)");
-                }
+            // One open periodic alert per room is enough
+            $hasPending = CleaningNotification::where('room_id', $room->id)
+                ->where('type', 'periodic')
+                ->where('status', 'pending')
+                ->exists();
+            if ($hasPending) {
+                continue;
             }
+
+            $checkIn = Carbon::parse($reservation->check_in_date)->startOfDay();
+            $lastCleaned = CleaningRecord::where('room_id', $room->id)
+                ->where('cleaned_at', '>=', $checkIn)
+                ->max('cleaned_at');
+            $since = $lastCleaned ? Carbon::parse($lastCleaned)->startOfDay() : $checkIn;
+
+            $days = (int) $since->diffInDays($today);
+            if ($days < self::INTERVAL_DAYS) {
+                continue;
+            }
+
+            CleaningNotification::create([
+                'room_id' => $room->id,
+                'reservation_id' => $reservation->id,
+                'type' => 'periodic',
+                'status' => 'pending',
+                'notes' => $lastCleaned ? "آخر نظافة قبل {$days} يوم" : "لم تُنظَّف منذ الوصول ({$days} يوم)",
+                'notified_at' => now(),
+            ]);
+
+            $created++;
+            $this->info("Periodic cleaning alert for room #{$room->number} ({$days} days)");
         }
 
-        $this->info("Created {$notificationsCreated} cleaning notification(s).");
-        return 0;
+        $this->info("Created {$created} cleaning notification(s).");
+
+        return self::SUCCESS;
     }
 }
