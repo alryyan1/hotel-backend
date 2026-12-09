@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Models\Cost;
 use App\Models\HotelSetting;
 use App\Models\ReservationService;
 use App\Models\Shift;
@@ -115,6 +116,10 @@ class ShiftController extends Controller
                 ->with(['service', 'room', 'reservation.customer:id,name', 'user:id,name'])
                 ->orderByDesc('id')
                 ->get(),
+            'costs' => $scoped(Cost::query())
+                ->with(['costCategory', 'user:id,name'])
+                ->orderByDesc('id')
+                ->get(),
         ]);
     }
 
@@ -157,6 +162,7 @@ class ShiftController extends Controller
             . $this->pdfTotals($summary)
             . $this->pdfMethodTable($summary)
             . ($users ? $this->pdfUsersTable($users) : '')
+            . $this->pdfExpenses($shift, $reportUser?->id)
             . ($reportUser ? $this->pdfUserOperations($shift, $reportUser->id) : '')
             . $this->pdfFooter($shift);
 
@@ -379,7 +385,7 @@ class ShiftController extends Controller
     /**
      * One currency box: reservations, services and a highlighted total.
      */
-    private function pdfCurrencyBox(string $title, string $unit, float $reservations, float $services): string
+    private function pdfCurrencyBox(string $title, string $unit, float $reservations, float $services, ?float $expenses = null): string
     {
         $row = fn (string $label, float $value) => '<tr><td width="55%" style="color:#555555;border-bottom:0.5px solid ' . self::PDF_BORDER . ';">' . $label
             . '</td><td width="45%" align="left" style="border-bottom:0.5px solid ' . self::PDF_BORDER . ';">' . $this->moneyLtr($value) . ' ' . $unit . '</td></tr>';
@@ -388,9 +394,10 @@ class ShiftController extends Controller
             . '<tr><td width="100%" style="background-color:' . self::PDF_HEAD_BG . ';color:#ffffff;font-weight:bold;font-size:11pt;">' . e($title) . '</td></tr>'
             . $row('إيرادات الحجوزات', $reservations)
             . $row('إيرادات الخدمات', $services)
-            . '<tr><td width="55%" style="background-color:' . self::PDF_SOFT_BG . ';font-weight:bold;">الإجمالي</td>'
+            . ($expenses !== null ? $row('المصروفات', -$expenses) : '')
+            . '<tr><td width="55%" style="background-color:' . self::PDF_SOFT_BG . ';font-weight:bold;">' . ($expenses !== null ? 'الصافي' : 'الإجمالي') . '</td>'
             . '<td width="45%" align="left" style="background-color:' . self::PDF_SOFT_BG . ';font-weight:bold;font-size:13pt;color:' . self::PDF_HEAD_BG . ';">'
-            . $this->moneyLtr($reservations + $services) . ' ' . $unit . '</td></tr></table>';
+            . $this->moneyLtr($reservations + $services - ($expenses ?? 0)) . ' ' . $unit . '</td></tr></table>';
     }
 
     /**
@@ -398,7 +405,7 @@ class ShiftController extends Controller
      */
     private function pdfTotals(array $summary): string
     {
-        $sdg = $this->pdfCurrencyBox('الجنيه السوداني (SDG)', 'ج.س', (float) ($summary['total_revenue'] ?? 0), (float) ($summary['total_service_revenue'] ?? 0));
+        $sdg = $this->pdfCurrencyBox('الجنيه السوداني (SDG)', 'ج.س', (float) ($summary['total_revenue'] ?? 0), (float) ($summary['total_service_revenue'] ?? 0), (float) ($summary['total_expenses'] ?? 0));
         $usd = $this->pdfCurrencyBox('الدولار (USD)', '$', (float) ($summary['total_revenue_usd_cash'] ?? 0), (float) ($summary['total_service_revenue_usd'] ?? 0));
 
         return $this->pdfSection('ملخص الإيرادات')
@@ -494,6 +501,37 @@ class ShiftController extends Controller
 
         return $this->pdfSection('إيرادات المستخدمين')
             . $this->pdfTable($this->pdfCurrencyColumns(16), $rows, $footer, 'لا توجد إيرادات', $this->pdfCurrencyGroups('المستخدم', 16));
+    }
+
+    /** Expenses paid during the shift (one user's only, for a user report). Expenses are always SDG. */
+    private function pdfExpenses(Shift $shift, ?int $userId): string
+    {
+        $methodLabels = ['cash' => 'نقدي', 'bankak' => 'بنكك'];
+        $costs = Cost::where('shift_id', $shift->id)
+            ->when($userId, fn ($q) => $q->where('user_id', $userId))
+            ->with(['costCategory', 'user:id,name'])
+            ->orderBy('id')
+            ->get();
+
+        if ($costs->isEmpty()) {
+            return '';
+        }
+
+        $rows = $costs->map(fn (Cost $c) => [
+            $c->date?->format('d/m') ?? '-',
+            e($c->description),
+            e($c->costCategory->name ?? $c->category ?? '-'),
+            $methodLabels[$c->payment_method] ?? e($c->payment_method ?? '-'),
+            e($c->user->name ?? '-'),
+            '<b>' . $this->money($c->amount) . '</b> ج.س',
+        ])->all();
+
+        return $this->pdfSection('المصروفات (' . count($rows) . ')')
+            . $this->pdfTable(
+                ['التاريخ' => 10, 'الوصف' => 30, 'الفئة' => 16, 'الطريقة' => 12, 'المستخدم' => 14, 'المبلغ' => 18],
+                $rows,
+                ['الإجمالي', '', '', '', '', '<b>' . $this->money($costs->sum('amount')) . '</b> ج.س'],
+            );
     }
 
     private function pdfFooter(Shift $shift): string

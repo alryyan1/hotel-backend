@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\Cost;
 use App\Models\ReservationService;
 use App\Models\Service;
 use App\Models\Shift;
@@ -146,6 +147,7 @@ class ShiftService
     {
         $userIds = Transaction::where('shift_id', $shift->id)->where('type', 'credit')->whereNotNull('user_id')->distinct()->pluck('user_id')
             ->merge(ReservationService::where('shift_id', $shift->id)->whereNotNull('paid_at')->whereNotNull('user_id')->distinct()->pluck('user_id'))
+            ->merge(Cost::where('shift_id', $shift->id)->whereNotNull('user_id')->distinct()->pluck('user_id'))
             ->unique()
             ->values();
 

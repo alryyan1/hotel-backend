@@ -129,6 +129,14 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('customers/{customer}/documents/{document}/file', [\App\Http\Controllers\Api\CustomerController::class, 'showDocument']);
     Route::delete('customers/{customer}/documents/{document}', [\App\Http\Controllers\Api\CustomerController::class, 'destroyDocument']);
 
+    // Costs (expenses)
+    Route::get('costs/export/excel', [\App\Http\Controllers\Api\CostController::class, 'exportExcel']);
+    Route::apiResource('costs', \App\Http\Controllers\Api\CostController::class)
+        ->middlewareFor(['store', 'update', 'destroy'], 'shift.open');
+
+    // Cost Categories
+    Route::apiResource('cost-categories', \App\Http\Controllers\Api\CostCategoryController::class);
+
     // Inventory Categories (must come before inventory routes to avoid route conflicts)
     Route::apiResource('inventory-categories', \App\Http\Controllers\Api\InventoryCategoryController::class);
     Route::get('inventory/categories', [\App\Http\Controllers\Api\InventoryCategoryController::class, 'index']);
@@ -178,4 +186,14 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('shifts/{shift}/pdf', [\App\Http\Controllers\Api\ShiftController::class, 'exportPdf']);
     Route::get('shifts', [\App\Http\Controllers\Api\ShiftController::class, 'index']);
     Route::get('shifts/{shift}', [\App\Http\Controllers\Api\ShiftController::class, 'show']);
+
+    // Accounting
+    Route::get('accounting/summary', [\App\Http\Controllers\Api\AccountingController::class, 'getSummary']);
+    Route::get('accounting/transactions', [\App\Http\Controllers\Api\AccountingController::class, 'getTransactions']);
+    Route::get('accounting/customer-balances', [\App\Http\Controllers\Api\AccountingController::class, 'getCustomerBalances']);
+    Route::get('accounting/monthly-report', [\App\Http\Controllers\Api\AccountingController::class, 'getMonthlyReport']);
+    Route::get('accounting/report/pdf', [\App\Http\Controllers\Api\AccountingController::class, 'exportReportPdf']);
+    Route::get('accounting/monthly-report/pdf', [\App\Http\Controllers\Api\AccountingController::class, 'exportMonthlyReportPdf']);
+    Route::get('accounting/net-breakdown/pdf', [\App\Http\Controllers\Api\AccountingController::class, 'exportNetBreakdownPdf']);
+    Route::get('accounting/report/excel', [\App\Http\Controllers\Api\AccountingController::class, 'exportReportExcel']);
 });

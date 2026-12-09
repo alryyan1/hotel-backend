@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\Cost;
 use App\Models\ReservationService;
 use App\Models\Transaction;
 use Illuminate\Support\Facades\DB;
@@ -24,20 +25,33 @@ class FinancialSummaryService
     {
         $transactionQuery = Transaction::query();
         $serviceQuery = ReservationService::query();
+        $costQuery = Cost::query();
 
         // Optional attribution filter (e.g. ['shift_id' => 3, 'user_id' => 7])
         foreach ($scope as $column => $value) {
             $transactionQuery->where($column, $value);
             $serviceQuery->where($column, $value);
+            $costQuery->where($column, $value);
         }
 
         if ($dateFrom) {
             $transactionQuery->where('transaction_date', '>=', $dateFrom);
+            $costQuery->where('date', '>=', $dateFrom);
         }
 
         if ($dateTo) {
             $transactionQuery->where('transaction_date', '<=', $dateTo);
+            $costQuery->where('date', '<=', $dateTo);
         }
+
+        // Expenses (costs) are always paid in SDG
+        $totalExpenses = (float) $costQuery->clone()->sum('amount');
+        $expensesByMethod = $costQuery->clone()
+            ->select('payment_method', DB::raw('SUM(amount) as total'))
+            ->groupBy('payment_method')
+            ->get()
+            ->mapWithKeys(fn ($item) => [$item->payment_method ?: 'unknown' => (float) $item->total])
+            ->toArray();
 
         $sdgTransactions = $transactionQuery->clone()->where('currency', 'SDG');
 
@@ -94,9 +108,9 @@ class FinancialSummaryService
         // Total service revenue
         $totalServiceRevenue = (float) $serviceQuery->sum('amount');
 
-        // Net profit (SDG revenue + service revenue) — USD cash
+        // Net profit (SDG revenue + service revenue - expenses) — USD cash
         // received is reported separately since it can't be summed with SDG.
-        $netProfit = $totalRevenue + $totalServiceRevenue;
+        $netProfit = $totalRevenue + $totalServiceRevenue - $totalExpenses;
 
         return [
             'total_revenue' => $totalRevenue,
@@ -106,6 +120,8 @@ class FinancialSummaryService
             'revenue_by_method' => $revenueByMethod,
             'services_by_method' => $serviceRevenueByMethod,
             'total_debits' => $totalDebits,
+            'total_expenses' => $totalExpenses,
+            'expenses_by_method' => $expensesByMethod,
             'net_profit' => $netProfit,
         ];
     }
