@@ -18,13 +18,21 @@ class CheckCleaningNotifications extends Command
 {
     private const INTERVAL_DAYS = 2;
 
-    protected $signature = 'cleaning:check-notifications';
+    protected $signature = 'cleaning:check-notifications
+                            {--reset : Dismiss all pending periodic alerts first (the 2-day count restarts from today)}';
 
     protected $description = 'Raise periodic cleaning alerts for occupied rooms (every 2 days since the last cleaning)';
 
     public function handle(): int
     {
         $today = today();
+
+        if ($this->option('reset')) {
+            $dismissed = CleaningNotification::where('type', 'periodic')
+                ->where('status', 'pending')
+                ->update(['status' => 'dismissed', 'updated_at' => now()]);
+            $this->info("Dismissed {$dismissed} pending periodic alert(s).");
+        }
 
         // Rooms with a guest in house. No check-out upper bound: a guest who
         // stayed past the check-out date still needs the room cleaned.
@@ -56,7 +64,18 @@ class CheckCleaningNotifications extends Command
             $lastCleaned = CleaningRecord::where('room_id', $room->id)
                 ->where('cleaned_at', '>=', $checkIn)
                 ->max('cleaned_at');
-            $since = $lastCleaned ? Carbon::parse($lastCleaned)->startOfDay() : $checkIn;
+            // Dismissing a periodic alert ("إلغاء") also restarts the count, so a
+            // dismissed alert doesn't come straight back on the next run
+            $lastDismissed = CleaningNotification::where('room_id', $room->id)
+                ->where('type', 'periodic')
+                ->where('status', 'dismissed')
+                ->where('updated_at', '>=', $checkIn)
+                ->max('updated_at');
+
+            $since = collect([$checkIn, $lastCleaned, $lastDismissed])
+                ->filter()
+                ->map(fn ($d) => Carbon::parse($d)->startOfDay())
+                ->max();
 
             $days = (int) $since->diffInDays($today);
             if ($days < self::INTERVAL_DAYS) {
@@ -68,7 +87,7 @@ class CheckCleaningNotifications extends Command
                 'reservation_id' => $reservation->id,
                 'type' => 'periodic',
                 'status' => 'pending',
-                'notes' => $lastCleaned ? "آخر نظافة قبل {$days} يوم" : "لم تُنظَّف منذ الوصول ({$days} يوم)",
+                'notes' => $lastCleaned || $lastDismissed ? "آخر نظافة قبل {$days} يوم" : "لم تُنظَّف منذ الوصول ({$days} يوم)",
                 'notified_at' => now(),
             ]);
 
